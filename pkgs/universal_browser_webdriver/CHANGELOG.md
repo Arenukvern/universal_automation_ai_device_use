@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+* **universal_browser_webdriver:** scrape-based semantic `snapshot()` (DOM+ARIA → `AxNode`, ADR 0009) — `a11yTree`/`evaluate` capabilities now true; `role`/`name` act locators resolve through the same in-page mapping; `ScrollAction` and `EvaluateAction` lowered to `execute/sync`; `NavigateAction` waits for load state and `ResolvedSession.url` tracks the live page; window-handle list/switch; typed `sudo safaridriver --enable` remedy and port-fallback spawn (`spawnOnAnyPort`).
+
 
 ## [0.3.1](https://github.com/Arenukvern/universal_automation_ai_device_use/compare/universal_browser_webdriver-v0.3.0...universal_browser_webdriver-v0.3.1) (2026-11-10)
 

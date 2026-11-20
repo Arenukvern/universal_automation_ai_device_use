@@ -195,6 +195,140 @@ void main() {
     );
   });
 
+  group('WebDriverDriver semantic scrape (ADR 0009)', () {
+    late WebDriverDriver driver;
+    late WebDriverClient sessionClient;
+
+    setUp(() async {
+      sessionClient = WebDriverClient(client.serverUri);
+      await sessionClient.newSession();
+      driver = WebDriverDriver(sessionClient);
+      addTearDown(sessionClient.deleteSession);
+    });
+
+    test('capabilities declare the scrape-based tree and evaluate', () {
+      expect(driver.capabilities.a11yTree, isTrue);
+      expect(driver.capabilities.evaluate, isTrue);
+    });
+
+    test('snapshot parses the scrape into the family node model', () async {
+      final snapshot = await driver.snapshot();
+      expect(snapshot.roots, hasLength(1));
+      expect(snapshot.roots.first.role, 'main');
+      final link = snapshot.roots.first.byRole('link', name: 'More information');
+      expect(link, isNotNull);
+      expect(link!.bounds, isNotNull);
+      expect(link.attributes['href'], 'https://fake.test/more');
+      expect(driver.lastUrl, Uri.parse('https://fake.test/page'));
+      expect(snapshot.revision, 0);
+    });
+
+    test('a changed URL bumps the revision (the navigation contract)',
+        () async {
+      await driver.snapshot();
+      final before = driver.lastUrl;
+      server.scrapeResult = {
+        ...server.scrapeResult,
+        'url': 'https://fake.test/next',
+      };
+      final snapshot = await driver.snapshot();
+      expect(snapshot.revision, 1);
+      expect(before, Uri.parse('https://fake.test/page'));
+      expect(driver.lastUrl, Uri.parse('https://fake.test/next'));
+    });
+
+    test('EvaluateAction wraps bare expressions, passes statements', () async {
+      await driver.perform(const EvaluateAction('1 + 1'));
+      expect(server.executedScripts.last, 'return (1 + 1)');
+      await driver.perform(const EvaluateAction('return 2 + 2;'));
+      expect(server.executedScripts.last, 'return 2 + 2;');
+    });
+
+    test('ScrollAction lowers to an in-page scrollBy with direction args',
+        () async {
+      await driver.perform(const ScrollAction(direction: 'up', distance: 300));
+      expect(server.executedScripts.last, contains('window.scrollBy'));
+      expect(server.executeArgs.last, ['up', 300.0]);
+    });
+
+    test('NavigateAction waits for load state before reporting', () async {
+      await driver.perform(
+        NavigateAction(Uri.parse('https://fake.test/after')),
+      );
+      expect(server.currentUrl, 'https://fake.test/after');
+      expect(
+        server.executedScripts,
+        contains(contains('document.readyState')),
+      );
+      expect(driver.lastUrl, Uri.parse('https://fake.test/after'));
+    });
+
+    test('role/name click resolves through the shared mapping', () async {
+      server.executeAnswers['__uatkResolve'] = true;
+      await driver.perform(
+        const ClickAction(role: 'link', name: 'More information'),
+      );
+      expect(server.clicks, [server.dataRefElementId]);
+      expect(
+        server.executedScripts.firstWhere((s) => s.contains('__uatkResolve')),
+        contains('__uatkSem'),
+      );
+    });
+
+    test('an unmatched role/name locator refuses with the locator named',
+        () async {
+      await expectLater(
+        driver.perform(const ClickAction(role: 'link', name: 'Nope')),
+        throwsA(
+          isA<ElementNotFoundException>().having(
+            (error) => error.locator,
+            'locator',
+            contains('role: link'),
+          ),
+        ),
+      );
+    });
+
+    test('select set-value dispatches the change event in-page', () async {
+      server.elements['#choice'] = 'elem-select';
+      server.executeAnswers['arguments[0].tagName'] = 'SELECT';
+      server.executeAnswers['dispatchEvent'] = true;
+      await driver.perform(
+        const SetValueAction('Option A', css: '#choice'),
+      );
+      expect(
+        server.executedScripts.where((s) => s.contains('dispatchEvent')),
+        hasLength(1),
+      );
+      expect(server.typedTexts, isEmpty);
+    });
+  });
+
+  group('Safari endpoint error mapping', () {
+    test('the remote-automation gate names the one-time remedy', () async {
+      await client.newSession();
+      server.failNext = (
+        error: 'session not created',
+        message: 'Could not create a session: You must enable '
+            "'Allow remote automation' in the Developer section of Safari "
+            'Settings to control Safari via WebDriver.',
+        status: 500,
+      );
+      final failing = WebDriverClient(client.serverUri);
+      await expectLater(
+        failing.newSession(),
+        throwsA(
+          isA<EndpointUnreachableException>()
+              .having(
+                (error) => error.details['remedy'],
+                'remedy',
+                contains('sudo safaridriver --enable'),
+              ),
+        ),
+      );
+    });
+  });
+
   automationDriverConformanceTests(
     'WebDriverDriver over FakeWebDriverServer',
     createDriver: () async {

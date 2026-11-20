@@ -13,8 +13,12 @@ Part of the `universal_automation_*` family
   typing, key actions, screenshots. Error envelopes map onto the family's
   typed exceptions.
 - `WebDriverDriver` — the family's observe/act/verify contract over a
-  session. Honest capability: classic WebDriver has no a11y-tree
-  endpoint, so `a11yTree` is `false` and `snapshot()` refuses loudly.
+  session. The semantic snapshot is **scraped in-page**: one
+  `execute/sync` DOM walk (tag + ARIA → role/name/value/bounds) rendered
+  into the family's `AxNode` model — the same observation format the CDP
+  and OS tiers emit. `role`/`name` act locators resolve through the SAME
+  mapping (ADR 0009), so a node the snapshot shows is the node an act
+  targets.
 - `SafariDriverEndpoint` — spawns/supervises `safaridriver -p <port>`
   and waits for `/status`. One-time setup: `safaridriver --enable`.
 - `package:universal_browser_webdriver/testing.dart` — a scriptable
@@ -35,7 +39,10 @@ await client.newSession(capabilities: {'browserName': 'safari'});
 
 ## Non-claims
 
-- No WebDriver BiDi yet (declared follow-up; CDP covers Chromium).
-- No accessibility-tree snapshots: that is the OS-native tier
-  (`universal_capture_macos`), not classic WebDriver.
-- `snapshot()` intentionally throws — a silent empty tree would be worse.
+- No WebDriver BiDi yet (declared follow-up; CDP covers Chromium) — no
+  console/network streams on this tier.
+- The scrape approximates computed roles from DOM + ARIA (scripts cannot
+  call `getComputedRole`); native dialogs (file pickers, print) stay
+  OS-tier territory.
+- Safari one-time gate: `sudo safaridriver --enable` (the failure names
+  the remedy).

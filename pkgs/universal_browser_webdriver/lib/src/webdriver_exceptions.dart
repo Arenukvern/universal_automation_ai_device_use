@@ -28,9 +28,18 @@ class WebDriverException extends ProtocolException {
         return DriverUnsupportedException('$error: $message');
       case 'session not created':
       case 'invalid session id':
+        // safaridriver spells out the one-time gate in the message; a
+        // typed remedy beats a bare unreachable.
+        final remedy = message.contains('remote automation')
+            ? {
+                'remedy':
+                    'run `sudo safaridriver --enable` once, then retry '
+                    '(macOS Safari remote automation is disabled)',
+              }
+            : null;
         return EndpointUnreachableException(
           '$error: $message',
-          details: {'error': error},
+          details: {'error': error, ...?remedy},
         );
       default:
         return WebDriverException(

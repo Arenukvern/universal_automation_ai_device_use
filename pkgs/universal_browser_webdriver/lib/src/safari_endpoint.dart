@@ -26,9 +26,50 @@ class SafariDriverEndpoint {
     int port = 7051,
     String binary = 'safaridriver',
     Duration timeout = const Duration(seconds: 15),
-  }) async {
+  }) => _spawnOne(port, binary, timeout);
+
+  /// Spawns on the first port from [ports] that answers — serve-side
+  /// convenience for machines where the default port is already taken.
+  ///
+  /// Each attempt gets one process; a process that exits early (port in
+  /// use) moves the scan to the next port instead of failing the serve.
+  static Future<SafariDriverEndpoint> spawnOnAnyPort({
+    List<int> ports = const [7051, 7052, 7053, 7054],
+    String binary = 'safaridriver',
+    Duration timeout = const Duration(seconds: 15),
+  }) {
+    assert(ports.isNotEmpty, 'ports must not be empty');
+    return _scanPorts(ports, binary, timeout);
+  }
+
+  static Future<SafariDriverEndpoint> _scanPorts(
+    List<int> ports,
+    String binary,
+    Duration timeout,
+  ) async {
+    Object? last;
+    for (final port in ports) {
+      try {
+        return await _spawnOne(port, binary, timeout);
+      } on Object catch (error) {
+        last = error;
+      }
+    }
+    throw EndpointUnreachableException(
+      'safaridriver did not accept any of the ports $ports',
+      details: {'ports': ports, 'lastError': '$last'},
+    );
+  }
+
+  static Future<SafariDriverEndpoint> _spawnOne(
+    int port,
+    String binary,
+    Duration timeout,
+  ) async {
     if (!Platform.isMacOS) {
-      throw const DriverUnsupportedException('safaridriver only exists on macOS');
+      throw const DriverUnsupportedException(
+        'safaridriver only exists on macOS',
+      );
     }
     final process = await Process.start(binary, ['-p', '$port']);
     final serverUri = Uri.parse('http://127.0.0.1:$port');

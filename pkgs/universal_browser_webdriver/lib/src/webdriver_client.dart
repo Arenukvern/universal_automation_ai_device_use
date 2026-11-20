@@ -262,4 +262,34 @@ class WebDriverClient {
     }
     return base64Decode(data);
   }
+
+  /// Evaluates [script] as the body of an anonymous function with [args]
+  /// bound to `arguments` — `POST /session/{id}/execute/sync` (W3C §16).
+  ///
+  /// The result must be JSON-encodable; WebKit serializes DOM nodes as
+  /// `{}` for classic WebDriver (no `remote end` DOM serialization), so
+  /// callers return plain data.
+  Future<Object?> executeScript(String script, List<Object?> args) async {
+    final result = await _send('POST', '/execute/sync', {
+      'script': script,
+      'args': args,
+    });
+    return result['value'];
+  }
+
+  /// All window handles of the session — Safari exposes one handle per
+  /// TAB as well as per window.
+  Future<List<String>> windowHandles() async {
+    final result = await _send('GET', '/window/handles');
+    final value = result['value'];
+    if (value is! List<Object?>) {
+      throw const ProtocolException('window handles returned no list');
+    }
+    return value.whereType<String>().toList(growable: false);
+  }
+
+  /// Switches the session's active context to [handle].
+  Future<void> switchToWindow(String handle) async {
+    await _send('POST', '/window', {'handle': handle});
+  }
 }

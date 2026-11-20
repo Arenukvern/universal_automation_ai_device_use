@@ -43,6 +43,48 @@ class FakeWebDriverServer {
   /// When set, the next command is answered with this error envelope.
   ({String error, String message, int status})? failNext;
 
+  /// Scripts recorded by `POST /session/{id}/execute/sync`, in order.
+  final List<String> executedScripts = [];
+
+  /// Arguments recorded for [executedScripts], in order.
+  final List<List<Object?>> executeArgs = [];
+
+  /// Execute/sync canned answers: the FIRST entry whose key is
+  /// contained in the script wins. The readyState default lets the
+  /// driver's navigation load-wait finish immediately.
+  final Map<String, Object?> executeAnswers = {
+    'document.readyState': 'complete',
+  };
+
+  /// Fallback execute/sync answer (`null` unless set).
+  Object? executeDefault;
+
+  /// The canned scrape page the driver's snapshot script receives.
+  Map<String, Object?> scrapeResult = {
+    'url': 'https://fake.test/page',
+    'title': 'Fake page',
+    'root': {
+      'role': 'main',
+      'children': [
+        {
+          'role': 'link',
+          'name': 'More information',
+          'bounds': {'left': 10.0, 'top': 20.0, 'width': 30.0, 'height': 12.0},
+          'attributes': {'href': 'https://fake.test/more'},
+        },
+      ],
+    },
+  };
+
+  /// Window handles reported by `GET /window/handles`.
+  List<String> windowHandleList = ['w-1', 'w-2'];
+
+  /// Handles recorded by `POST /window` (session switches), in order.
+  final List<String> windowSwitches = [];
+
+  /// Element id returned for the driver's `data-uatk…` resolve marks.
+  String? dataRefElementId = 'elem-uatk';
+
   /// Recorded BiDi command method names, in order.
   final List<String> bidiCommands = [];
 
@@ -214,7 +256,8 @@ class FakeWebDriverServer {
       } else if (request.method == 'POST' && rest == '/element') {
         final selector =
             ((body as Map<String, Object?>?)?['value'] as String?) ?? '';
-        final id = elements[selector];
+        final id = elements[selector] ??
+            (selector.startsWith('[data-uatk') ? dataRefElementId : null);
         if (id == null) {
           request.response.statusCode = 404;
           request.response.headers.contentType = ContentType.json;
@@ -227,6 +270,31 @@ class FakeWebDriverServer {
           return;
         }
         await ok({elementWireKey: id});
+      } else if (request.method == 'POST' && rest == '/execute/sync') {
+        final bodyMap = body as Map<String, Object?>? ?? const {};
+        final script = bodyMap['script'] as String? ?? '';
+        final args = bodyMap['args'] as List<Object?>? ?? const [];
+        executedScripts.add(script);
+        executeArgs.add(List<Object?>.from(args));
+        if (script.contains('__uatkSnapshot')) {
+          await ok(scrapeResult);
+        } else {
+          Object? answer;
+          for (final entry in executeAnswers.entries) {
+            if (script.contains(entry.key)) {
+              answer = entry.value;
+              break;
+            }
+          }
+          await ok(answer ?? executeDefault);
+        }
+      } else if (request.method == 'GET' && rest == '/window/handles') {
+        await ok(windowHandleList);
+      } else if (request.method == 'POST' && rest == '/window') {
+        windowSwitches.add(
+          ((body as Map<String, Object?>?)?['handle'] as String?) ?? '',
+        );
+        await ok(null);
       } else if (request.method == 'GET' && rest.endsWith('/text')) {
         await ok(elementTextValue);
       } else if (request.method == 'POST' && rest.endsWith('/click')) {

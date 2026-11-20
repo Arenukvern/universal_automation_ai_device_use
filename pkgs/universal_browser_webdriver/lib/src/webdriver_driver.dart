@@ -6,10 +6,14 @@ import 'webdriver_client.dart';
 
 /// [AutomationDriver] over a W3C WebDriver session.
 ///
-/// The classic WebDriver protocol has no accessibility-tree endpoint, so
-/// `capabilities.a11yTree` is declared `false` and [snapshot] refuses
-/// loudly — semantic snapshots for Safari arrive through the OS-native
-/// tier, not through WebDriver.
+/// Classic WebDriver has no accessibility-tree endpoint, so the semantic
+/// snapshot is **scraped in-page**: one `execute/sync` walk of the DOM
+/// (tag + ARIA → role, name/value/bounds per node) rendered straight
+/// into the family's [AxNode] model — the same observation format the
+/// CDP and OS tiers emit, so the observe→act loop reads identically on
+/// Safari. Role resolution for `role`/`name` act locators runs the SAME
+/// mapping, so a node seen in [snapshot] is the node an act targets
+/// (ADR 0009).
 ///
 /// The tier is also a [ConfigurableCapture], but the standard offers
 /// exactly one capture verb: `GET /session/{id}/screenshot` returns a PNG
@@ -23,6 +27,8 @@ class WebDriverDriver implements AutomationDriver, ConfigurableCapture {
 
   final WebDriverClient _client;
   bool _closed = false;
+  Uri? _lastUrl;
+  int _revision = 0;
 
   @override
   DriverCapabilities get capabilities => const DriverCapabilities(
@@ -31,16 +37,47 @@ class WebDriverDriver implements AutomationDriver, ConfigurableCapture {
     pointerCoordinates: true,
     semanticWrite: true,
     navigate: true,
+    // The scrape-based semantic snapshot (ADR 0009): DOM+ARIA in-page,
+    // not a protocol a11y endpoint — but the family contract holds.
+    a11yTree: true,
+    evaluate: true,
   );
 
   /// The underlying client.
   WebDriverClient get client => _client;
 
+  /// The last URL this driver observed or navigated to; `null` before
+  /// the first page contact. Lets compositions track the live surface
+  /// the way the CDP tier reports `target.url`.
+  Uri? get lastUrl => _lastUrl;
+
   @override
   Future<Snapshot> snapshot() async {
-    throw const DriverUnsupportedException(
-      'classic WebDriver has no accessibility-tree endpoint; '
-      'use the OS-native tier for semantic snapshots',
+    final result = await _client.executeScript(
+      '$_semanticLib$_snapshotEntry\nreturn __uatkSnapshot();',
+      const [],
+    );
+    if (result is! Map<String, Object?>) {
+      throw const ProtocolException('webdriver scrape returned no page map');
+    }
+    final url = result['url'];
+    if (url is String && url.isNotEmpty) {
+      final parsed = Uri.tryParse(url);
+      // First contact is not a change — there are no earlier nodes to
+      // invalidate; only a LATER page switch bumps the revision.
+      if (parsed != null && parsed != _lastUrl) {
+        if (_lastUrl != null) _revision++;
+        _lastUrl = parsed;
+      }
+    }
+    final rootJson = result['root'];
+    final root = rootJson is Map<String, Object?>
+        ? AxNode.fromJson(rootJson)
+        : null;
+    return Snapshot(
+      roots: root == null ? const [] : [root],
+      capturedAt: DateTime.now(),
+      revision: _revision,
     );
   }
 
@@ -52,20 +89,20 @@ class WebDriverDriver implements AutomationDriver, ConfigurableCapture {
         // tier, protocol ones included.
         validateOpenableUrl(url);
         await _client.navigate(url);
-      case ClickAction(:final css, :final name):
+        await _waitForLoad();
+        _lastUrl = url;
+        _revision++;
+      case ClickAction(:final css, :final role, :final name):
         final element = css != null
             ? await _client.findElementByCss(css)
-            : await _client.findElement('link text', name!);
+            : await _resolveByRole(role ?? 'generic', name);
         await _client.elementClick(element);
       case TypeAction(:final text, :final css, :final submit):
         final element = await _client.findElementByCss(css ?? 'body');
         await _client.sendKeys(element, text);
         if (submit) await _client.keyPress('\n');
-      case ScrollAction():
-        throw const DriverUnsupportedException(
-          'surface scrolling is not part of this driver\'s protocol; '
-          'it refuses loudly instead of silently dropping it',
-        );
+      case ScrollAction(:final direction, :final distance):
+        await _scroll(direction, distance);
       case KeyPressAction(:final key, :final modifiers):
         if (modifiers.isEmpty) {
           final wireKey = _wireKeys[key];
@@ -95,10 +132,14 @@ class WebDriverDriver implements AutomationDriver, ConfigurableCapture {
           ]);
         }
       case EvaluateAction(:final expression):
-        throw DriverUnsupportedException(
-          'classic WebDriver has no script endpoint; got '
-          '${expression.length} chars',
-        );
+        // W3C execute/sync runs a function BODY; a bare expression needs
+        // the `return`. Multi-statement sources (they carry their own
+        // `return`) pass through untouched.
+        final trimmed = expression.trim();
+        final body = trimmed.startsWith('return ') || trimmed.contains(';')
+            ? trimmed
+            : 'return ($trimmed)';
+        await _client.executeScript(body, const []);
       case ClickAtAction(
         :final x,
         :final y,
@@ -145,16 +186,11 @@ class WebDriverDriver implements AutomationDriver, ConfigurableCapture {
           'the WebDriver tier has no surface action registry; '
           'InvokeAction("$name") needs the instrumented or CDP tier',
         );
-      case SetValueAction(:final value, :final css) when css != null:
-        // Set-value semantics: replace, not append — clear first.
-        final element = await _client.findElementByCss(css);
-        await _client.clearElement(element);
-        await _client.sendKeys(element, value);
-      case SetValueAction():
-        throw const DriverUnsupportedException(
-          'the WebDriver tier sets values by css selector; role/name '
-          'semantic writes need the OS or instrumented tier (ADR 0064)',
-        );
+      case SetValueAction(:final value, :final css, :final role, :final name):
+        final element = css != null
+            ? await _client.findElementByCss(css)
+            : await _resolveByRole(role ?? 'generic', name);
+        await _setValue(element, value);
       case ElementAction(:final action):
         throw DriverUnsupportedException(
           'the WebDriver protocol has no advertised-action surface '
@@ -218,6 +254,87 @@ class WebDriverDriver implements AutomationDriver, ConfigurableCapture {
     if (_closed) return;
     _closed = true;
     await _client.deleteSession();
+  }
+
+  Future<void> _waitForLoad({
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
+    final deadline = DateTime.now().add(timeout);
+    while (DateTime.now().isBefore(deadline)) {
+      try {
+        final state = await _client.executeScript(
+          'return document.readyState',
+          const [],
+        );
+        if (state == 'complete') return;
+      } on Object {
+        // A navigation tearing the context down races the poll; the
+        // bounded retry below handles it.
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+    }
+    // Best-effort: a slow page must not wedge the act loop. The next
+    // snapshot reports whatever is there now.
+  }
+
+  Future<void> _scroll(String direction, double? distance) async {
+    final dir = direction.toLowerCase();
+    await _client.executeScript(_scrollScript, [dir, distance]);
+    // The scroll result is ignored; the next snapshot reports the
+    // scrolled surface either way.
+  }
+
+  /// Resolves a `role`/`name` locator through the SAME semantic mapping
+  /// [snapshot] renders — an act never targets a node the observation
+  /// could not have shown (ADR 0009).
+  ///
+  /// The matching element is marked with a unique `data-` attribute in
+  /// the page, then located through the trusted CSS finder, so the click
+  /// and keystrokes stay protocol-synthesized events (not in-page
+  /// `element.click()` calls).
+  Future<WebElement> _resolveByRole(String role, String? name) async {
+    final ref = 'uatk${DateTime.now().microsecondsSinceEpoch}';
+    final script =
+        '$_semanticLib$_resolveEntry\n'
+        'return __uatkResolve('
+        '${_jsString(role)}, '
+        '${name == null ? 'null' : _jsString(name)}, '
+        '${_jsString(ref)});';
+    final match = await _client.executeScript(script, const []);
+    if (match is! bool || !match) {
+      throw ElementNotFoundException(
+        'role: $role, name: ${name ?? 'any'}',
+        'no rendered element matches the semantic locator '
+        '(role: $role, name: ${name ?? 'any'}); observe first — '
+        'the locator must match what the snapshot shows',
+      );
+    }
+    return _client.findElementByCss('[data-$ref]');
+  }
+
+  Future<void> _setValue(WebElement element, String value) async {
+    // Element arguments travel as wire references (the W3C element key).
+    final tag = await _client.executeScript(
+      'return arguments[0].tagName',
+      [element.toWire()],
+    );
+    if (tag is String && (tag == 'SELECT' || tag == 'OPTION')) {
+      // Selects don't take synthetic keystrokes; the in-page write
+      // dispatches the change event so frameworks react.
+      final ok = await _client.executeScript(
+        _selectValueScript,
+        [element.toWire(), value],
+      );
+      if (ok is! bool || !ok) {
+        throw ElementNotFoundException(
+          'value: $value',
+          'no option matches "$value" on the select',
+        );
+      }
+      return;
+    }
+    await _client.clearElement(element);
+    await _client.sendKeys(element, value);
   }
 }
 
@@ -303,3 +420,200 @@ Future<void> _dispatchPointerChord(
     },
   ]);
 }
+
+String _jsString(String value) {
+  // Single-quoted JS literal, backslashes and quotes escaped. Raw
+  // strings keep the backslash characters literal in THIS file too.
+  const backslash = r'\';
+  const doubleBackslash = r'\\';
+  final noBackslashes = value.replaceAll(backslash, doubleBackslash);
+  final noQuotes = noBackslashes.replaceAll("'", "$backslash'");
+  return "'$noQuotes'";
+}
+
+/// The in-page semantic library shared by [WebDriverDriver.snapshot]'s
+/// walk and `_resolveByRole`'s locator — one role mapping, two callers,
+/// so an act never targets a node the observation could not have shown
+/// (ADR 0009). Raw string: the JS reaches the page verbatim.
+const _semanticLib = r'''
+(() => {
+  if (window.__uatkSem) return;
+  window.__uatkSem = {
+    roleName(el) {
+      const explicit = el.getAttribute('role');
+      if (explicit) return explicit;
+      const tag = el.tagName.toLowerCase();
+      if (tag === 'a') return 'link';
+      if (tag === 'button') return 'button';
+      if (tag === 'input') {
+        const t = (el.type || 'text').toLowerCase();
+        if (t === 'button' || t === 'submit' || t === 'reset') return 'button';
+        if (t === 'checkbox') return 'checkbox';
+        if (t === 'radio') return 'radio';
+        if (t === 'range') return 'slider';
+        if (t === 'hidden') return null;
+        return 'textbox';
+      }
+      if (tag === 'textarea') return 'textbox';
+      if (tag === 'select') return 'combobox';
+      if (/^h[1-6]$/.test(tag)) return 'heading';
+      if (tag === 'img') return 'image';
+      if (tag === 'nav') return 'navigation';
+      if (tag === 'main') return 'main';
+      if (tag === 'form') return 'form';
+      if (tag === 'table') return 'table';
+      if (tag === 'label') return 'label';
+      if (el.isContentEditable) return 'textbox';
+      return 'generic';
+    },
+    nameOf(el) {
+      const aria = el.getAttribute('aria-label');
+      if (aria && aria.trim()) return aria.trim();
+      const labelledby = el.getAttribute('aria-labelledby');
+      if (labelledby) {
+        const joined = labelledby.split(/\s+/)
+          .map(id => { const n = document.getElementById(id);
+                       return n ? n.textContent : ''; })
+          .join(' ').trim();
+        if (joined) return joined;
+      }
+      const tag = el.tagName;
+      if (tag === 'IMG') {
+        const alt = el.getAttribute('alt');
+        if (alt && alt.trim()) return alt.trim();
+      }
+      if (tag === 'INPUT' || tag === 'TEXTAREA') {
+        const ph = el.getAttribute('placeholder');
+        if (ph && ph.trim()) return ph.trim();
+        const labels = el.labels;
+        if (labels && labels.length) {
+          const t = (labels[0].textContent || '').trim();
+          if (t) return t;
+        }
+      }
+      return null;
+    },
+    valueOf(el) {
+      const tag = el.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return String(el.value);
+      if (tag === 'SELECT' && el.selectedOptions &&
+          el.selectedOptions.length) {
+        return el.selectedOptions[0].textContent.trim();
+      }
+      return null;
+    },
+    ownText(el, cap) {
+      let out = '';
+      for (const n of el.childNodes) {
+        if (n.nodeType === 3) out += n.textContent;
+      }
+      out = out.replace(/\s+/g, ' ').trim();
+      return cap && out.length > cap ? out.slice(0, cap) : out;
+    },
+    visible(el) {
+      if (el.getAttribute('aria-hidden') === 'true') return false;
+      if (el.getClientRects().length === 0) return false;
+      return true;
+    },
+    nodeOf(el, depth, budget) {
+      if (budget.count <= 0 || depth > 80) { budget.truncated = true; return null; }
+      const role = this.roleName(el);
+      if (role === null) return null;
+      if (!this.visible(el)) return null;
+      const kids = [];
+      for (const child of el.children) {
+        const node = this.nodeOf(child, depth + 1, budget);
+        if (node !== null) kids.push(node);
+      }
+      const name = this.nameOf(el);
+      const text = this.ownText(el, 120);
+      const id = el.id || '';
+      const meaningful = role !== 'generic' || name || text || id ||
+          ['button', 'link', 'textbox', 'checkbox', 'radio', 'slider',
+           'combobox', 'option'].includes(role);
+      if (!meaningful && kids.length === 0) return null;
+      if (!meaningful && kids.length === 1) return kids[0]; // hoist wrapper
+      const r = el.getBoundingClientRect();
+      const attributes = {};
+      if (id) attributes.identifier = id;
+      if (role === 'link' && el.href) attributes.href = el.href;
+      if (el.disabled || el.getAttribute('aria-disabled') === 'true') {
+        attributes.disabled = 'true';
+      }
+      const checked = el.getAttribute('aria-checked') ??
+          (el.checked === true ? 'true' : null);
+      if (checked != null) attributes.checked = checked;
+      budget.count--;
+      return {
+        role: role,
+        name: name || (role !== 'generic' ? null : (text || null)),
+        value: this.valueOf(el),
+        bounds: {left: r.left, top: r.top, width: r.width, height: r.height},
+        attributes: attributes,
+        children: kids,
+      };
+    },
+  };
+})();
+''';
+
+/// Snapshot-side entry: one bounded walk of the body, returning the page
+/// identity plus the semantic root. Truncation is marked on the root's
+/// attributes — a hidden budget overflow is never a silent one.
+const _snapshotEntry = '''
+function __uatkSnapshot() {
+  const budget = {count: 600, truncated: false};
+  const rootEl = document.body || document.documentElement;
+  const root = window.__uatkSem.nodeOf(rootEl, 0, budget);
+  if (root && budget.truncated) root.attributes.truncated = 'true';
+  return {url: location.href, title: document.title, root: root};
+}
+''';
+
+/// Locator-side entry: find the first rendered element matching the
+/// semantic locator and mark it with a unique attribute for the trusted
+/// CSS find.
+const _resolveEntry = '''
+function __uatkResolve(role, name, ref) {
+  const candidates = document.querySelectorAll('body *');
+  for (const el of candidates) {
+    if (window.__uatkSem.roleName(el) !== role) continue;
+    if (!window.__uatkSem.visible(el)) continue;
+    if (name != null) {
+      const shown = window.__uatkSem.nameOf(el) ||
+          window.__uatkSem.ownText(el, 120);
+      if (!shown || shown !== name) continue;
+    }
+    el.setAttribute('data-' + ref, '1');
+    return true;
+  }
+  return false;
+}
+''';
+
+const _scrollScript = '''
+const dir = arguments[0], d = arguments[1];
+const fallback = dir === 'up' || dir === 'down'
+    ? Math.round(window.innerHeight * 0.8)
+    : Math.round(window.innerWidth * 0.8);
+const step = (d == null ? fallback : d) * (dir === 'up' || dir === 'left' ? -1 : 1);
+window.scrollBy({left: dir === 'left' || dir === 'right' ? step : 0,
+                 top: dir === 'up' || dir === 'down' ? step : 0,
+                 behavior: 'instant'});
+return [window.scrollX, window.scrollY];
+''';
+
+const _selectValueScript = '''
+const el = arguments[0], value = arguments[1];
+if (el.tagName === 'OPTION') {
+  el.selected = true;
+} else {
+  const match = [...el.options].find(o => o.value === value ||
+      o.textContent.trim() === value);
+  if (!match) return false;
+  el.value = match.value;
+}
+el.dispatchEvent(new Event('input', {bubbles: true}));
+el.dispatchEvent(new Event('change', {bubbles: true}));
+return true;
+''';
