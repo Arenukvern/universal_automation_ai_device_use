@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:universal_automation_interface/universal_automation_interface.dart';
 import 'package:universal_automation_semantics/universal_automation_semantics.dart';
+import 'package:universal_browser_webdriver/universal_browser_webdriver.dart';
 import 'package:universal_driver_macos/universal_driver_macos.dart';
 import 'package:xsoulspace_permission_core/xsoulspace_permission_core.dart';
 
@@ -117,6 +118,12 @@ final class ToolkitMcpServer {
   final String _jobsDirectory;
   SessionRegistry? _registry;
   JobQueue? _jobQueue;
+
+  /// The lazily spawned Safari WebDriver endpoint (ADR 0009): created on
+  /// the first Safari-anchored or navigate call on a macOS
+  /// desktop-default server with no browser tier configured. The process
+  /// outlives nothing — [dispose] stops it.
+  SafariDriverEndpoint? _safariEndpoint;
 
   /// `~/.uatk/jobs`, or a temp sibling when HOME is unavailable.
   static String _defaultJobsDirectory() {
@@ -401,6 +408,12 @@ final class ToolkitMcpServer {
     }
     final resolvedTransport = transport ?? _defaultTransport;
     if (resolvedTransport == AutomationTransport.osAccessibility) {
+      // ADR 0009 Safari auto-route: on macOS the Safari browser is
+      // drivable (tracked session, semantic scrape) — a Safari anchor or
+      // a navigate with no configured browser tier lands there instead
+      // of the untracked system-browser open.
+      final safari = await _maybeAttachSafari(arguments, affinityVerb);
+      if (safari != null) return safari;
       final app = arguments['app'];
       if (app is Map<Object?, Object?>) {
         // The ADR 0064 anchor: bind the named application, not focus.
@@ -445,6 +458,61 @@ final class ToolkitMcpServer {
       _withTargetSelector(uri, arguments),
       resolvedTransport,
     );
+  }
+
+  /// Attaches the Safari WebDriver session when this call means Safari
+  /// (ADR 0009): a `com.apple.Safari` app anchor, or a navigate verb
+  /// that would otherwise open the untracked system browser on a macOS
+  /// desktop-default server with no browser tier configured. `null`
+  /// means "not a Safari call" — the caller continues down its tier.
+  ///
+  /// A configured webdriver endpoint wins without spawning; the CDP
+  /// affinity path (above) has already taken Chromium endpoints. The
+  /// spawn is lazy and reused for the server's lifetime; a missing
+  /// `safaridriver --enable` surfaces as a typed remedy, never a silent
+  /// fall back to the OS tier.
+  Future<ResolvedSession?> _maybeAttachSafari(
+    Map<String, Object?> arguments,
+    String? affinityVerb,
+  ) async {
+    if (!Platform.isMacOS) return null;
+    if (arguments['transport'] != null || arguments['endpoint'] != null) {
+      return null;
+    }
+    final app = arguments['app'];
+    final safariAnchor = app is Map<Object?, Object?> &&
+        (app['bundleId'] == 'com.apple.Safari' || app['name'] == 'Safari');
+    final navigateFallback =
+        affinityVerb == 'navigate' &&
+        app == null &&
+        arguments['url'] is String &&
+        _configuredBrowser() == null;
+    if (!safariAnchor && !navigateFallback) return null;
+    final configured = _endpoints[AutomationTransport.webdriver];
+    final Uri uri;
+    if (configured != null) {
+      uri = configured;
+    } else {
+      // Lazy spawn, reused for the server's lifetime (ADR 0009).
+      final endpoint =
+          _safariEndpoint ??= await SafariDriverEndpoint.spawnOnAnyPort();
+      uri = endpoint.client.serverUri;
+    }
+    try {
+      return await _sessions.attachUri(
+        uri,
+        AutomationTransport.webdriver,
+      );
+    } on EndpointUnreachableException catch (error) {
+      throw McpToolError(error.message, details: error.details);
+    }
+  }
+
+  /// Stops the lazily spawned Safari driver process. Idempotent.
+  Future<void> dispose() async {
+    await _sessions.detachAll();
+    await _safariEndpoint?.stop();
+    _safariEndpoint = null;
   }
 
   /// The endpoint with the browser-tab selector folded in.
@@ -687,6 +755,16 @@ final class ToolkitMcpServer {
                 'anchor. Drive it: attach a browser tier (serve --cdp, '
                 'env UNIVERSAL_AUTOMATION_CDP, or --browser-handle) and '
                 'navigate routes there automatically.',
+          },
+        if (action == 'navigate' &&
+            session.binding.transport == AutomationTransport.webdriver)
+          'navigate': {
+            'surface': 'safari (webdriver)',
+            'drivable': true,
+            'hint':
+                'tracked safaridriver session — observe/act/screenshot '
+                'attach here; role/name locators resolve against the '
+                'same semantic mapping the snapshot renders (ADR 0009)',
           },
       };
     } else {
@@ -1294,6 +1372,16 @@ final class ToolkitMcpServer {
             ],
           },
         },
+        // ADR 0009: on macOS, Safari app anchors and untracked navigates
+        // land on the tracked safaridriver session (semantic scrape
+        // snapshots; one-time `sudo safaridriver --enable`).
+        if (Platform.isMacOS)
+          'safari': {
+            'autoRoute': _defaultTransport == AutomationTransport.osAccessibility,
+            'configuredWebdriver': _endpoints[AutomationTransport.webdriver] != null,
+            'spawned': _safariEndpoint != null,
+            'oneTimeSetup': 'sudo safaridriver --enable',
+          },
       },
       'routing': {
         'instrumentedAffinityVerbs': instrumentedAffinityVerbs.toList(),
@@ -1952,41 +2040,50 @@ Future<void> serveMcpStdio({
     browserHandle: browserHandle,
   );
   final lines = stdin.transform(utf8.decoder).transform(const LineSplitter());
-  await for (final line in lines) {
-    final trimmed = line.trim();
-    if (trimmed.isEmpty) continue;
-    Map<String, Object?> message;
-    try {
-      final decoded = jsonDecode(trimmed);
-      if (decoded is! Map<String, Object?>) {
+  try {
+    await for (final line in lines) {
+      final trimmed = line.trim();
+      if (trimmed.isEmpty) continue;
+      Map<String, Object?> message;
+      try {
+        final decoded = jsonDecode(trimmed);
+        if (decoded is! Map<String, Object?>) {
+          stdout.writeln(
+            jsonEncode({
+              'jsonrpc': '2.0',
+              'id': null,
+              'error': {'code': -32600, 'message': 'not a request object'},
+            }),
+          );
+          continue;
+        }
+        message = decoded;
+      } on FormatException catch (error) {
         stdout.writeln(
           jsonEncode({
             'jsonrpc': '2.0',
             'id': null,
-            'error': {'code': -32600, 'message': 'not a request object'},
+            'error': {
+              'code': -32700,
+              'message': 'parse error: ${error.message}',
+            },
           }),
         );
         continue;
       }
-      message = decoded;
-    } on FormatException catch (error) {
-      stdout.writeln(
-        jsonEncode({
-          'jsonrpc': '2.0',
-          'id': null,
-          'error': {'code': -32700, 'message': 'parse error: ${error.message}'},
-        }),
-      );
-      continue;
+      final response = await server.handle(message);
+      for (final notice in server.takeOutbound()) {
+        stdout.writeln(jsonEncode(notice));
+      }
+      if (response != null) {
+        stdout.writeln(jsonEncode(response));
+      }
+      await stdout.flush();
     }
-    final response = await server.handle(message);
-    for (final notice in server.takeOutbound()) {
-      stdout.writeln(jsonEncode(notice));
-    }
-    if (response != null) {
-      stdout.writeln(jsonEncode(response));
-    }
-    await stdout.flush();
+  } finally {
+    // A lazily spawned Safari driver process must not outlive the serve
+    // (ADR 0009): stop it with the loop, even on a mid-message abort.
+    await server.dispose();
   }
 }
 

@@ -270,18 +270,21 @@ final class SessionRegistry {
 
 final class _WebdriverResolvedSession implements ResolvedSession {
   _WebdriverResolvedSession(this.binding, this.client)
-    : driver = WebDriverDriver(client);
+    : _webDriver = WebDriverDriver(client) {
+    driver = _webDriver;
+  }
 
   final WebDriverClient client;
+  final WebDriverDriver _webDriver;
+
+  @override
+  late final AutomationDriver driver;
 
   @override
   final SessionBinding binding;
 
   @override
-  final AutomationDriver driver;
-
-  @override
-  Uri? get url => null;
+  Uri? get url => _webDriver.lastUrl;
 
   @override
   BehavioralDriver? asBehavioral() => null;

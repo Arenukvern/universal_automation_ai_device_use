@@ -1,0 +1,86 @@
+---
+title: One semantic experience — Safari via safaridriver, scrape-based snapshots
+status: accepted
+date: 2026-11-21
+---
+
+# ADR 0009: One semantic experience — Safari via safaridriver, scrape-based snapshots
+
+Amends [0003](/decisions/0003_seamless_tier_routing_and_system_browser_open)
+(navigate/system-browser split) and
+[0007](/decisions/0007_os_ax_web_fidelity_window_local_preview) (OS-AX web
+fidelity).
+
+## Problem
+
+Measured on macOS 27.2 (2026-11-21, dart_changesets session): with a
+desktop-default serve and no browser tier configured, a Safari app anchor or
+a `navigate` lands on the **untracked system-browser surface** (`drivable:
+false`); OS-tier observe over Safari AX returns `url: null`, no tab
+addressing, a duplicated pane render, and 84 KB payloads for one page;
+background Chrome returns `uaWebRootFound: false` (Chromium builds web AX
+lazily). Meanwhile `universal_browser_webdriver` already shipped a complete
+`safaridriver` adapter (`SafariDriverEndpoint` + `WebDriverClient`) whose
+`snapshot()` refused because classic WebDriver has no a11y-tree endpoint.
+
+## Decision
+
+1. **Safari auto-route (serve wiring).** On macOS, a
+   `com.apple.Safari`/`"Safari"` app anchor — or a `navigate` that would
+   otherwise open the untracked system browser — attaches the tracked
+   safaridriver session (lazily spawned via
+   `SafariDriverEndpoint.spawnOnAnyPort`, reused for the server's
+   lifetime, stopped on stdio-loop exit). A configured CDP tier keeps
+   winning for affinity verbs; a configured `--webdriver` endpoint wins
+   without spawning. Refuse-not-degrade: a missing
+   `sudo safaridriver --enable` surfaces as a typed
+   `EndpointUnreachableException` whose details carry the remedy — never
+   a silent fall back to the OS tier.
+2. **Scrape-based `snapshot()` for `WebDriverDriver`.** One in-page
+   `execute/sync` walk (tag + ARIA → role, `aria-label`/labelledby/alt/
+   placeholder/label → name, value, `getBoundingClientRect` bounds,
+   id/`href`/disabled/checked attributes, 600-node budget marked on the
+   root) renders straight into the family's `AxNode` model — the same
+   observation format the CDP and OS tiers emit. `capabilities.a11yTree`
+   and `evaluate` become `true`; the conformance suite's snapshot contract
+   now runs on this tier. Element budget overflow is marked
+   (`truncated`), never silent.
+3. **Observe–act locator identity.** `role`/`name` act locators resolve
+   through the SAME in-page semantic library the snapshot renders; the
+   matched element is marked with a unique `data-` attribute and located
+   through the trusted CSS finder, so clicks/keys stay protocol-synthesized
+   events. An unmatched locator throws `ElementNotFoundException` naming
+   the locator.
+4. **Honest verb lifts.** `EvaluateAction` lowers to `execute/sync` (bare
+   expressions are wrapped in `return (…)`); `ScrollAction` lowers to
+   `window.scrollBy` with the direction/distance arguments; `NavigateAction`
+   waits bounded for `document.readyState == 'complete'` (best-effort, 8 s)
+   and tracks the live URL — `ResolvedSession.url` now reports it, so
+   `targetUrl`-style attach receipts work. `SetValueAction` on
+   `<select>` writes in-page and dispatches `input`/`change`.
+5. **Universality law.** The experience is the **Snapshot model + the
+   act contract**, not a transport: CDP fills it for Chromium
+   (rich DOM/eval/console), WebDriver fills it for Safari (and any
+   geckodriver-style remote — the same scrape path applies), OS AX fills
+   it for native apps. Every OS driver package in the family
+   (macOS AX, Linux AT-SPI, Windows UIA) already implements the same
+   `AutomationDriver` interface; nothing new is needed for "apps
+   regardless of OS" beyond what ADR 0064 and the per-OS drivers already
+   ship. The per-OS engine list: Chromium→CDP, Safari→safaridriver,
+   Firefox→WebDriver (same scrape), native apps→AX/AT-SPI/UIA.
+
+## Non-claims
+
+- No WebDriver BiDi for Safari: no console/network streams on this tier
+  (declared follow-up stays Chromium-only; `bidi()` still refuses when the
+  remote end advertises no socket).
+- The in-page scrape approximates computed roles (no `getComputedRole`
+  from scripts); ARIA attributes and tag shapes are the source of truth.
+- Native dialogs (file pickers, print) stay OS-tier territory — hybrid
+  sessions (page via WebDriver, dialog via AX) remain manual composition.
+- The AX assistive kick (`xs_axdrv_request_accessibility_json` sets
+  `AXManualAccessibility` + `AXEnhancedUserInterface`) exists; background
+  Chromium may still report `uaWebRootFound: false` on the FIRST observe
+  (tree materializes asynchronously) — reobserve, don't retry the kick.
+- Live-fire on real Safari awaits the one-time `safaridriver --enable`
+  (owner gate); the fake remote end covers the contract in CI.
