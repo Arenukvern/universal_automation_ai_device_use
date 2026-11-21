@@ -1,0 +1,125 @@
+---
+title: The lens — texture-plane capture, event-plane presence, on-demand byte plane
+status: accepted
+date: 2026-11-21
+---
+
+# ADR 0010: The lens — texture-plane capture, event-plane presence, on-demand byte plane
+
+Amends [0009](/decisions/0009_universal_semantic_experience_safari_webdriver.mdx)
+(the background matrix: CG metadata awareness, SCK pixel observation, the
+nonactivating-panel direction).
+
+## Problem
+
+The owner's product direction (stated three times this arc): agents act on
+the user's machine in the background — the zero-activation law — but
+nobody can SEE what they are doing without shifting focus. ADR 0009
+measured the raw capabilities (CG window metadata works everywhere;
+ScreenCaptureKit captures background windows' pixels; AX dies for
+background web on every browser). What was missing was the surface: a
+live, legible view of ANY surface agents act on — not a webview (owner
+rejection: "it is not view for web, it is view for any actions agents are
+doing"), not the WebSocket-frame streaming proposed earlier (owner
+objection: serialization duplication + GC pressure — the previous design
+would allocate 1.5–2.5 MB/s of Dart bytes at 5 fps 1440×900 for pixels
+the GPU already holds).
+
+## Decision — the OBS capture model
+
+OBS is the proven instance of the right architecture; the lens mirrors it
+exactly:
+
+1. **Capture delivers GPU textures, not bytes.** ScreenCaptureKit window
+   streams (`SCContentFilter(desktopIndependentWindow:)`) produce
+   IOSurface-backed `CVPixelBuffer`s; the lens plugin registers them as
+   Flutter external textures (`FlutterTexture.copyPixelBuffer`); the
+   engine's Metal renderer wraps the IOSurface. **Zero Dart allocations
+   per frame** — nothing serializes on the hot path.
+2. **The preview never serializes.** The lens pane is a `Texture` widget.
+   No JPEG encode, no base64, no WebSocket frames on the display path.
+3. **Encode only at the output boundary.** The byte plane is one-shot:
+   `LensController.burst(windowId, maxPx)` → PNG for agent evidence
+   (the ADR 0009 admin-panel capture, productized). SCScreenshotManager
+   one-shots (macOS 14+); below that the lens refuses honestly rather
+   than popping the live stream's frame.
+4. **Per-source streams, damage-driven.** One `SCStream` per windowId,
+   reference-counted consumers — N lens widgets share one textureId; the
+   last consumer stops the stream and unregisters (**no consumer → no
+   stream**, the absolute cost law). SCK delivers only-on-change, so a
+   still admin page costs ~nothing.
+
+### The three planes
+
+| Plane | Carrier | Law |
+|---|---|---|
+| **Texture** (the lens view) | SCK → IOSurface → `Texture` widget | zero Dart bytes per frame |
+| **Event** (presence + receipts) | tiny structured JSON (agentId, surface, pointer, receipt, ts) via `automation_presence` poll | KB-scale, never frames |
+| **Byte** (evidence) | `burst` one-shot PNG only | the agent samples when it decides |
+
+### Energy policy — configurable, never a gate (owner decision)
+
+MacBooks live on battery; the policy is a default the host overrides per
+attach: `performance` (60 fps, native), `balanced` (30 fps, 1440 px),
+`saver` (10 fps, 720 px), applied via `SCStreamConfiguration` at create
+and reconfigured mid-flight. Power-state awareness (the ADR 0061 pattern)
+shifts defaults and is a later composition; only cost-proportionality is
+absolute.
+
+### Presence — soft-only v1 (owner decision)
+
+Every act/observe/computer call carries an **agentId** (explicit argument
+> MCP clientInfo name > fallback) — transport-independent, so MCP
+clients, harness actors, and plain code callers compose. `PresenceBus`
+records agentId → surface/pointer/verb/receipt/ts; `automation_presence`
+polls it; receipts name their agent and carry soft-collision warnings
+when agents overlap a surface. **No hard claims in v1** — reservation
+discipline belongs to the harness, not to pixels.
+
+## Implementation
+
+- `flutter_pkgs/universal_automation_lens` — the first Flutter-deps
+  package of the repo, macOS plugin (`darwin/Classes/LensPlugin.swift`):
+  refcounted window-stream registry, energy spec, burst, CG `listWindows`,
+  typed `LensConsentException` (consent attaches to the HOST app; loud,
+  never an empty pane). `LensView` + `LensController` on the Dart side.
+  Measured on macOS 27.2: the SCK surface is async-first
+  (`excludingDesktopWindows`/`startCapture` awaited; CVPixelBuffer
+  retention via `Unmanaged`; `registerTexture`→`register` rename) — the
+  capture bridge's pattern held.
+- Toolkit: `PresenceBus` + `automation_presence` + `agentId` on
+  act/observe/computer (receipts name the agent; consent subjects keep
+  session identity — the registry cache never keys per agent).
+- last_answer: `LensSurface` hosts the pane in-process (texture plane +
+  window picker + energy presets + presence overlay), fed by a minimal
+  JSON-RPC-over-dio client (`AutomationMcpClient`) for act/observe/
+  presence against the resident serve. Registered as the `lens` surface
+  AND a miniwindow spec.
+
+## Deviation recorded: `flutter_pkgs/` beside `pkgs/`
+
+The plan placed the lens in `pkgs/` as a workspace member. Measured: the
+workspace CI resolves with a standalone Dart SDK on ubuntu
+(`dart pub get`), which **cannot** resolve `sdk: flutter` dependencies —
+a Flutter-deps package inside `pkgs/*` breaks the workspace gate
+(reproduced: "Because probe depends on flutter from sdk which doesn't
+exist"). The lens has no workspace dependencies (host-side glue), so it
+lives in `flutter_pkgs/` beside the pure-Dart workspace. Same repo, same
+gates (its own `flutter analyze`/`flutter test`/`flutter build macos`),
+no CI change until a Flutter lane is wanted.
+
+## Non-claims
+
+- Windows/Linux lens engines (WGC→D3D, PipeWire→DMA-BUF) are declared
+  follow-ups on the same plugin seam — macOS shipped this decision.
+- The resident serve is NOT in the pixel path: capture lives in the host
+  process; the serve stays the act/observe brain. No continuous byte
+  streaming to agents — bursts only; a future vision loop wanting
+  low-fps bytes is a new decision.
+- Presence v1 is soft-only; hard claims need their own decision.
+- Pointer coordinates recorded by acts are surface-local numbers for the
+  receipt; normalized overlay mapping is the host lens's concern.
+- The e2e pane-live proof (background Safari in last_answer's lens with
+  two concurrent agentIds) awaits a debug run of the hosted app — the
+  plugin's own gates (analyze clean, 21/21 tests, `lens_example.app`
+  build) are this decision's measured receipt so far.

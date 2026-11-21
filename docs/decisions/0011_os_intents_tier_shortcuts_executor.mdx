@@ -1,0 +1,82 @@
+---
+title: The OS-intents tier — the 2026 App Intents surface, Shortcuts-layer executor
+status: accepted
+date: 2026-11-21
+---
+
+# ADR 0011: The OS-intents tier — the 2026 App Intents surface, Shortcuts-layer executor
+
+Composes with [0009](/decisions/0009_universal_semantic_experience_safari_webdriver.mdx)
+(the universality law: native apps→AX) and [0006](/decisions/0006_universal_tooling_runtime.mdx)
+(the hosted-runtime pattern this driver package joins).
+
+## Problem
+
+Native-app automation today rides the AX tier (ADR 0064 background
+actuation). Apple's App Intents are the MODERN semantic layer — typed,
+permissioned, discoverable across apps and devices (the owner's
+correction, 2026-11: "apple intents are accessible via shortcuts and
+spotlight + apple do have api per 2026 november"; WWDC26 added the
+cross-app invoke/discovery API set). intentcall was BUILT for this
+intention (declarer/projector: `platform_sync` already emits App Intents
+Swift into host apps) but deliberately never drives. UA needed the
+executor tier.
+
+## Decision
+
+1. **Bind symbols against the installed SDK at implementation start**
+   (the plan's own step). Measured, Xcode 27.2 / macOS 27.2
+   (2026-11-21): the WWDC26 surface compiles — `IntentExecutionTargets`,
+   `IntentValueRepresentation`, `RelevantEntities`, `EntityCollection`,
+   `SyncableEntity`, `LongRunningIntent` all resolve — **but they are
+   intent-AUTHOR protocols**, conformed inside the declaring app. The
+   installed SDK exposes no public outside-process invoke API. The
+   system mediates cross-app invocation.
+
+2. **The executor surface an agent process can actually drive is the
+   Shortcuts layer.** Apps project their intents there as actions;
+   `shortcuts list` enumerates, `shortcuts run` invokes (stdin via
+   `-i -`). `pkgs/universal_driver_intents` ships `IntentsDriver`:
+   `AutomationDriver` + `AutomationActionCatalog` over the CLI, with an
+   injectable process seam. `snapshot()`/`screenshot()` refuse loudly —
+   this tier carries neither tree nor pixels (the target app's own tier
+   observes; this tier invokes).
+
+3. **The planned Swift bridge is NOT built in v1** — the binding step
+   disproved its premise (no public invoke API to bridge). It returns
+   if/when a future SDK exposes one, or when UA hosts intent-declaring
+   apps (in-process declaration uses the author-side APIs — that is
+   intentcall `platform_sync`'s territory).
+
+4. **Compose with intentcall, never migrate** (owner direction). UA
+   consumes `intentcall_core` + `intentcall_schema` as published
+   (1.3.x, pure Dart, hosted): `IntentsCatalogBridge` projects the
+   catalog into `AgentIntentDescriptor`s — slugified bare names (the
+   validation contract), the REAL spaced shortcut name carried in the
+   automation hint's `locator['name']` (intentcall's custom-hint rule),
+   declared inputSchemas verbatim. intentcall stays the
+   declarer/projector; UA executes. The compatibility lock lives in
+   `universal_driver_intents`'s tests (the toolkit's golden test stays
+   package-agnostic).
+
+## Live receipt (2026-11-21, this machine)
+
+43 shortcuts enumerated through the driver (`shortcuts list` parity); a
+missing-shortcut run raises the typed `ProtocolException` with the
+shortcut name + exit code (the run path proven end-to-end, failure
+semantics loud). A success-path run flips real machine state (the
+owner's own power/audio shortcuts) — left as the owner's one-command
+check: `dart run tool/live_probe.dart` then e.g.
+`driver.perform(InvokeAction('High Power'))`.
+
+## Non-claims
+
+- Per-app intent coverage depends on apps DECLARING intents (and living
+  in /Applications); apps that expose nothing stay invisible here —
+  honest-by-absence, never a guess.
+- No in-process AppIntents declaration in UA packages (that is the
+  host app's, via intentcall platform_sync).
+- sdef (Apple Events dictionaries) enumeration and URL-entity fallbacks
+  are declared follow-ups — different transports, same driver seam.
+- Non-macOS: `actions()` returns an empty catalog; `perform` surfaces
+  the CLI's absence — refusal, not emulation.
