@@ -105,4 +105,11 @@ class LensController {
   /// at [maxPx] on the long edge. The ONLY path that encodes pixels.
   Future<Uint8List?> burst(int windowId, {int maxPx = 1280}) => _channel
       .invokeMethod<Uint8List>('burst', {'windowId': windowId, 'maxPx': maxPx});
+
+  /// Closes the controller's streams (streams stop delivering; attached
+  /// windows stay attached until their LensViews detach).
+  void dispose() {
+    _windowGone.close();
+    _status.close();
+  }
 }
