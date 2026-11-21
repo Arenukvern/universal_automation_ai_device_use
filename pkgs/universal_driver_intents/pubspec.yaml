@@ -1,0 +1,36 @@
+name: universal_driver_intents
+description: >-
+  The OS-intents tier (ADR 0011): an executor for Apple's cross-app
+  intent surface. macOS-first. The installed 27.2 SDK binds the WWDC26
+  AppIntents symbols (IntentExecutionTargets/RelevantEntities/…) but
+  they are intent-AUTHOR protocols — the system exposes no public
+  outside-process invoke API — so the executor surface an agent can
+  actually drive is the Shortcuts layer (apps project intents there as
+  actions). Primary: the `shortcuts` CLI (list/run, stdin input).
+  Composes with intentcall (declarer/projector — apps declare intents,
+  platform_sync emits their Swift; UA executes).
+version: 0.1.0
+homepage: https://github.com/Arenukvern/universal_automation_ai_device_use
+repository: https://github.com/Arenukvern/universal_automation_ai_device_use
+issue_tracker: https://github.com/Arenukvern/universal_automation_ai_device_use/issues
+documentation: https://github.com/Arenukvern/universal_automation_ai_device_use/tree/main/pkgs/universal_driver_intents
+
+environment:
+  sdk: ^3.13.0
+
+resolution: workspace
+
+dependencies:
+  intentcall_core: ^1.3.0
+  intentcall_schema: ^1.3.0
+  meta: ^1.19.0
+  universal_automation_interface: ^0.5.0
+
+dev_dependencies:
+  lints: ^6.0.0
+  test: ^1.31.2
+topics:
+  - automation
+  - intents
+  - shortcuts
+  - agents
