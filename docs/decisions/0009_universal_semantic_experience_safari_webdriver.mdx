@@ -69,6 +69,22 @@ lazily). Meanwhile `universal_browser_webdriver` already shipped a complete
    ship. The per-OS engine list: Chromium→CDP, Safari→safaridriver,
    Firefox→WebDriver (same scrape), native apps→AX/AT-SPI/UIA.
 
+## Amendment (2026-11-21): the regular-people path
+
+Owner decision the same day: `sudo safaridriver --enable` is a one-time
+edge case regular users will not clear, so the Safari experience must
+**work without it**. The spawn path now degrades **loudly** instead of
+erroring: a failed spawned-session attach records the gate failure and
+the call continues down the OS tier — `navigate` still opens the page
+(system browser), and `app: {name: Safari}` observes/acts over the AX
+tree — with `safariFallback` receipts on every navigate/observe naming
+the upgrade (tracked session, live url, tab addressing, scrape
+snapshots). A **user-configured** `--webdriver` endpoint still fails
+loudly (its owner chose that tier). Cleared on the first successful
+attach. The refuse-not-degrade rule stays intact: degradation is real
+capability loss (no live url, no tab addressing), and the receipts say
+so on every call.
+
 ## Non-claims
 
 - No WebDriver BiDi for Safari: no console/network streams on this tier
@@ -82,5 +98,6 @@ lazily). Meanwhile `universal_browser_webdriver` already shipped a complete
   `AXManualAccessibility` + `AXEnhancedUserInterface`) exists; background
   Chromium may still report `uaWebRootFound: false` on the FIRST observe
   (tree materializes asynchronously) — reobserve, don't retry the kick.
-- Live-fire on real Safari awaits the one-time `safaridriver --enable`
-  (owner gate); the fake remote end covers the contract in CI.
+- E2E without the gate (2026-11-21): pub.dev package page → Admin panel
+  driven through the AOT build over the OS tier, receipts reporting the
+  fallback — see docs/evidence for the run record.

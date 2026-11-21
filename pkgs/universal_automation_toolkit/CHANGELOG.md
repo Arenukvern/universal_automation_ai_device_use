@@ -4,7 +4,7 @@
 
 ### Features
 
-* **universal_automation_toolkit:** Safari auto-route (ADR 0009) — a `com.apple.Safari` app anchor or an otherwise-untracked `navigate` on a macOS desktop-default serve attaches the tracked safaridriver session (lazy `spawnOnAnyPort`, stopped on stdio exit); the typed `session not created` failure carries the one-time `sudo safaridriver --enable` remedy; `automation_capabilities` reports the `safari` record; webdriver sessions now report their live `url`.
+* **universal_automation_toolkit:** Safari auto-route (ADR 0009) — a `com.apple.Safari` app anchor or an otherwise-untracked `navigate` on a macOS desktop-default serve attaches the tracked safaridriver session (lazy `spawnOnAnyPort`, stopped on stdio exit); the typed `session not created` failure carries the one-time `sudo safaridriver --enable` remedy; `automation_capabilities` reports the `safari` record; webdriver sessions now report their live `url`. **Regular-people path (ADR 0009 amendment):** without the one-time `sudo safaridriver --enable`, the spawned Safari session degrades loudly to the OS tier — the page still opens and Safari observes/acts over AX — with `safariFallback` receipts on every navigate/observe naming the upgrade.
 
 ## [0.5.1](https://github.com/Arenukvern/universal_automation_ai_device_use/compare/universal_automation_toolkit-v0.5.0...universal_automation_toolkit-v0.5.1) (2026-11-10)
 

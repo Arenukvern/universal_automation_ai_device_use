@@ -125,6 +125,13 @@ final class ToolkitMcpServer {
   /// outlives nothing — [dispose] stops it.
   SafariDriverEndpoint? _safariEndpoint;
 
+  /// Why the last Safari webdriver attach failed, when it did — the
+  /// loud-degradation receipt (ADR 0009 amendment): the one-time
+  /// `sudo safaridriver --enable` gate is an edge case regular users do
+  /// not clear, so the Safari experience falls back to the OS tier and
+  /// every receipt names the upgrade. Cleared on a successful attach.
+  String? _safariGateFailure;
+
   /// `~/.uatk/jobs`, or a temp sibling when HOME is unavailable.
   static String _defaultJobsDirectory() {
     final home = Platform.environment['HOME'];
@@ -464,13 +471,12 @@ final class ToolkitMcpServer {
   /// (ADR 0009): a `com.apple.Safari` app anchor, or a navigate verb
   /// that would otherwise open the untracked system browser on a macOS
   /// desktop-default server with no browser tier configured. `null`
-  /// means "not a Safari call" — the caller continues down its tier.
-  ///
-  /// A configured webdriver endpoint wins without spawning; the CDP
-  /// affinity path (above) has already taken Chromium endpoints. The
-  /// spawn is lazy and reused for the server's lifetime; a missing
-  /// `safaridriver --enable` surfaces as a typed remedy, never a silent
-  /// fall back to the OS tier.
+  /// means "attach the OS tier instead" — either not a Safari call, or
+  /// the spawned session failed and the regular-people path applies
+  /// (loud degradation, receipts name the `--enable` upgrade). A
+  /// user-configured webdriver endpoint wins without spawning and fails
+  /// loudly; the CDP affinity path (above) has already taken Chromium
+  /// endpoints. The spawn is lazy and reused for the server's lifetime.
   Future<ResolvedSession?> _maybeAttachSafari(
     Map<String, Object?> arguments,
     String? affinityVerb,
@@ -489,22 +495,32 @@ final class ToolkitMcpServer {
         _configuredBrowser() == null;
     if (!safariAnchor && !navigateFallback) return null;
     final configured = _endpoints[AutomationTransport.webdriver];
-    final Uri uri;
     if (configured != null) {
-      uri = configured;
-    } else {
+      // The user chose this endpoint explicitly — its failures are loud.
+      return _sessions.attachUri(configured, AutomationTransport.webdriver);
+    }
+    try {
       // Lazy spawn, reused for the server's lifetime (ADR 0009).
       final endpoint =
           _safariEndpoint ??= await SafariDriverEndpoint.spawnOnAnyPort();
-      uri = endpoint.client.serverUri;
-    }
-    try {
-      return await _sessions.attachUri(
-        uri,
+      final attached = await _sessions.attachUri(
+        endpoint.client.serverUri,
         AutomationTransport.webdriver,
       );
+      _safariGateFailure = null;
+      return attached;
     } on EndpointUnreachableException catch (error) {
-      throw McpToolError(error.message, details: error.details);
+      // ADR 0009 amendment (regular-people path): the Safari experience
+      // must work without the one-time `sudo safaridriver --enable`.
+      // A spawned-session failure degrades LOUDLY to the OS tier — the
+      // navigate still opens the page, Safari's AX tree still observes
+      // and acts — and every receipt names the upgrade. A user-configured
+      // webdriver endpoint took the loud path above.
+      _safariGateFailure =
+          'safaridriver unavailable: ${error.message} — one-time '
+          '`sudo safaridriver --enable` upgrades Safari to the tracked '
+          'session (live url, tab addressing, scrape snapshots)';
+      return null;
     }
   }
 
@@ -542,11 +558,21 @@ final class ToolkitMcpServer {
     final session = await _session(arguments);
     _applyMacosObservePrefs(session.driver, arguments);
     final snapshot = await session.driver.snapshot();
+    final appAnchor = arguments['app'];
+    final safariAnchored = appAnchor is Map<Object?, Object?> &&
+        (appAnchor['bundleId'] == 'com.apple.Safari' ||
+            appAnchor['name'] == 'Safari');
     final base = {
       'endpoint':
           '${session.binding.resolveUri(_overrides) ?? _endpoints[session.binding.transport]}',
       'transport': session.binding.transport.name,
       'url': session.url?.toString(),
+      // ADR 0009 amendment receipt: Safari anchored on the OS tier while
+      // the tracked webdriver session is gated (regular-people path).
+      if (safariAnchored &&
+          session.binding.transport == AutomationTransport.osAccessibility &&
+          _safariGateFailure != null)
+        'safariFallback': _safariGateFailure,
     };
     final viewValue = arguments['view'];
     final at = arguments['at'];
@@ -755,6 +781,11 @@ final class ToolkitMcpServer {
                 'anchor. Drive it: attach a browser tier (serve --cdp, '
                 'env UNIVERSAL_AUTOMATION_CDP, or --browser-handle) and '
                 'navigate routes there automatically.',
+            if (_safariGateFailure != null)
+              'safariFallback':
+                  'Safari tracked session unavailable: '
+                  '${_safariGateFailure!.substring(0, _safariGateFailure!.length.clamp(0, 200))} '
+                  'Meanwhile: app:{name: Safari} observe/act work over AX.',
           },
         if (action == 'navigate' &&
             session.binding.transport == AutomationTransport.webdriver)
