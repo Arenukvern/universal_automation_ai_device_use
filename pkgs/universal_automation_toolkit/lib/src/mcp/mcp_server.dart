@@ -119,18 +119,21 @@ final class ToolkitMcpServer {
   SessionRegistry? _registry;
   JobQueue? _jobQueue;
 
-  /// The lazily spawned Safari WebDriver endpoint (ADR 0009): created on
-  /// the first Safari-anchored or navigate call on a macOS
-  /// desktop-default server with no browser tier configured. The process
-  /// outlives nothing — [dispose] stops it.
+  /// The lazily spawned Safari WebDriver endpoint (ADR 0009): spawned
+  /// ONLY on explicit `transport: "webdriver"` opt-in (the failing
+  /// safaridriver session attempt activates Safari — the auto-route
+  /// never spawns). The process outlives nothing — [dispose] stops it.
   SafariDriverEndpoint? _safariEndpoint;
 
-  /// Why the last Safari webdriver attach failed, when it did — the
-  /// loud-degradation receipt (ADR 0009 amendment): the one-time
-  /// `sudo safaridriver --enable` gate is an edge case regular users do
-  /// not clear, so the Safari experience falls back to the OS tier and
-  /// every receipt names the upgrade. Cleared on a successful attach.
-  String? _safariGateFailure;
+  /// The standing opt-in receipt: what a Safari anchor on the OS tier
+  /// means, and what the tracked session would add.
+  static const _safariOptInReceipt =
+      'Safari runs on the OS tier here: pages opened in the background '
+      '(no focus taken) and the Window menu names the tabs, but page '
+      'controls need the tracked session — one-time `sudo safaridriver '
+      '--enable`, then pass transport: "webdriver" (safaridriver\'s '
+      'failing session attempt activates Safari, so it never spawns '
+      'implicitly)';
 
   /// `~/.uatk/jobs`, or a temp sibling when HOME is unavailable.
   static String _defaultJobsDirectory() {
@@ -448,6 +451,27 @@ final class ToolkitMcpServer {
     }
     uri ??= _endpoints[resolvedTransport];
     if (uri == null) {
+      // ADR 0009 opt-in: `transport: "webdriver"` with no endpoint on
+      // macOS spawns the tracked Safari session on purpose — the caller
+      // asked for the browser tier by name, so the safaridriver gate
+      // failure is a LOUD typed remedy, never a silent OS fallback.
+      if (resolvedTransport == AutomationTransport.webdriver &&
+          endpointValue == null &&
+          Platform.isMacOS &&
+          _defaultTransport == AutomationTransport.osAccessibility) {
+        try {
+          final endpoint =
+              _safariEndpoint ??= await SafariDriverEndpoint.spawnOnAnyPort();
+          return await _sessions.attachUri(
+            endpoint.client.serverUri,
+            AutomationTransport.webdriver,
+          );
+        } on EndpointUnreachableException catch (error) {
+          await _safariEndpoint?.stop();
+          _safariEndpoint = null;
+          throw McpToolError(error.message, details: error.details);
+        }
+      }
       throw McpToolError(
         'no endpoint for transport "${resolvedTransport.name}": start '
         'serve with --cdp/--webdriver/--vm/--os, set env '
@@ -468,15 +492,13 @@ final class ToolkitMcpServer {
   }
 
   /// Attaches the Safari WebDriver session when this call means Safari
-  /// (ADR 0009): a `com.apple.Safari` app anchor, or a navigate verb
-  /// that would otherwise open the untracked system browser on a macOS
-  /// desktop-default server with no browser tier configured. `null`
-  /// means "attach the OS tier instead" — either not a Safari call, or
-  /// the spawned session failed and the regular-people path applies
-  /// (loud degradation, receipts name the `--enable` upgrade). A
-  /// user-configured webdriver endpoint wins without spawning and fails
-  /// loudly; the CDP affinity path (above) has already taken Chromium
-  /// endpoints. The spawn is lazy and reused for the server's lifetime.
+  /// (ADR 0009): a `com.apple.Safari` app anchor or a navigate verb that
+  /// would otherwise open the untracked system browser — served by the
+  /// OS tier with the opt-in receipt, never by an implicit spawn (the
+  /// failing safaridriver session attempt activates Safari — measured).
+  /// `null` means "attach the OS tier instead". A user-configured
+  /// webdriver endpoint serves a Safari anchor without spawning; the
+  /// CDP affinity path (above) has already taken Chromium endpoints.
   Future<ResolvedSession?> _maybeAttachSafari(
     Map<String, Object?> arguments,
     String? affinityVerb,
@@ -496,32 +518,17 @@ final class ToolkitMcpServer {
     if (!safariAnchor && !navigateFallback) return null;
     final configured = _endpoints[AutomationTransport.webdriver];
     if (configured != null) {
-      // The user chose this endpoint explicitly — its failures are loud.
+      // A configured webdriver endpoint serves a Safari anchor without
+      // spawning; its failures stay loud (the user chose the tier).
       return _sessions.attachUri(configured, AutomationTransport.webdriver);
     }
-    try {
-      // Lazy spawn, reused for the server's lifetime (ADR 0009).
-      final endpoint =
-          _safariEndpoint ??= await SafariDriverEndpoint.spawnOnAnyPort();
-      final attached = await _sessions.attachUri(
-        endpoint.client.serverUri,
-        AutomationTransport.webdriver,
-      );
-      _safariGateFailure = null;
-      return attached;
-    } on EndpointUnreachableException catch (error) {
-      // ADR 0009 amendment (regular-people path): the Safari experience
-      // must work without the one-time `sudo safaridriver --enable`.
-      // A spawned-session failure degrades LOUDLY to the OS tier — the
-      // navigate still opens the page, Safari's AX tree still observes
-      // and acts — and every receipt names the upgrade. A user-configured
-      // webdriver endpoint took the loud path above.
-      _safariGateFailure =
-          'safaridriver unavailable: ${error.message} — one-time '
-          '`sudo safaridriver --enable` upgrades Safari to the tracked '
-          'session (live url, tab addressing, scrape snapshots)';
-      return null;
-    }
+    // ADR 0009 amendment (zero-activation law, measured): safaridriver's
+    // failing session attempt ACTIVATES Safari even though the session
+    // never opens — so the auto-route NEVER spawns. The default Safari
+    // experience is the OS tier with fallback receipts; the tracked
+    // scrape-backed session is explicit opt-in (`transport: "webdriver"`,
+    // handled in [_attachSession]).
+    return null;
   }
 
   /// Stops the lazily spawned Safari driver process. Idempotent.
@@ -567,12 +574,11 @@ final class ToolkitMcpServer {
           '${session.binding.resolveUri(_overrides) ?? _endpoints[session.binding.transport]}',
       'transport': session.binding.transport.name,
       'url': session.url?.toString(),
-      // ADR 0009 amendment receipt: Safari anchored on the OS tier while
-      // the tracked webdriver session is gated (regular-people path).
+      // ADR 0009 amendment receipt: Safari anchored on the OS tier —
+      // what works here and what the tracked session would add.
       if (safariAnchored &&
-          session.binding.transport == AutomationTransport.osAccessibility &&
-          _safariGateFailure != null)
-        'safariFallback': _safariGateFailure,
+          session.binding.transport == AutomationTransport.osAccessibility)
+        'safariOptIn': _safariOptInReceipt,
     };
     final viewValue = arguments['view'];
     final at = arguments['at'];
@@ -781,11 +787,7 @@ final class ToolkitMcpServer {
                 'anchor. Drive it: attach a browser tier (serve --cdp, '
                 'env UNIVERSAL_AUTOMATION_CDP, or --browser-handle) and '
                 'navigate routes there automatically.',
-            if (_safariGateFailure != null)
-              'safariFallback':
-                  'Safari tracked session unavailable: '
-                  '${_safariGateFailure!.substring(0, _safariGateFailure!.length.clamp(0, 200))} '
-                  'Meanwhile: app:{name: Safari} observe/act work over AX.',
+            'safariOptIn': _safariOptInReceipt,
           },
         if (action == 'navigate' &&
             session.binding.transport == AutomationTransport.webdriver)

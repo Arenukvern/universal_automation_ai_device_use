@@ -65,6 +65,12 @@ abstract interface class AxDriverBridge {
   /// Brings the application with [pid] to the front (7 unknown, 8 failed).
   int activateApp(int pid);
 
+  /// Opens [url] in the default handler without activating it — the
+  /// ADR 0064 no-focus navigate lowering (NSWorkspace, `activates:
+  /// false`). True on success; false means the caller falls back to the
+  /// portable shell path (`open -g`, which macOS 27.2 browsers ignore).
+  bool openUrlBackground(Uri url);
+
   /// Launches (or activates) [bundleId]; returns its pid, negative on
   /// error (-7 unknown bundle id, -8 launch failed).
   int launchApp(String bundleId);
@@ -340,6 +346,21 @@ final class NativeAxDriverBridge
 
   @override
   int terminateApp(int pid) => axdrvTerminateApp(pid);
+
+  @override
+  bool openUrlBackground(Uri url) {
+    if (url.scheme != 'http' && url.scheme != 'https') return false;
+    final pointer = url.toString().toNativeUtf8();
+    try {
+      return axdrvOpenUrlBackground(pointer) == 0;
+    } on Object {
+      // An older native bundle without the symbol: the caller falls
+      // back to the portable shell path.
+      return false;
+    } finally {
+      calloc.free(pointer);
+    }
+  }
 
   @override
   int press(int handle) => axdrvPress(handle);

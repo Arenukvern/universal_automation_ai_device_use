@@ -1397,3 +1397,32 @@ public func xs_axdrv_request_accessibility_json(
           let json = String(data: data, encoding: .utf8) else { return 3 }
     return strdupOut(json, outJson)
 }
+
+/// Opens one URL in the default handler WITHOUT activating it — the
+/// ADR 0064 no-focus contract for the desktop-tier navigate lowering.
+/// `open -g` is measured to lose on macOS 27.2: Safari (and Chrome)
+/// activate on the GetURL Apple Event even with the background flag.
+/// NSWorkspace honors both knobs — `activates = false` AND
+/// `.withoutActivation` — so the URL lands as a background tab and the
+/// user's frontmost app is untouched. Returns 0 on success; non-zero
+/// codes are argument/URL/launch failures (callers fall back to the
+/// portable shell path).
+@_cdecl("xs_axdrv_open_url_background")
+public func xs_axdrv_open_url_background(_ urlC: UnsafePointer<CChar>?) -> Int32 {
+    guard let urlC else { return 1 }
+    guard let url = URL(string: String(cString: urlC)),
+          url.scheme == "http" || url.scheme == "https"
+    else { return 2 }
+    let configuration = NSWorkspace.OpenConfiguration()
+    configuration.activates = false
+    // The OpenConfiguration overload is the async one; block the calling
+    // thread (a short CLI call) until the launch settles.
+    let semaphore = DispatchSemaphore(value: 0)
+    var launched = false
+    NSWorkspace.shared.open(url, configuration: configuration) { _, error in
+        launched = error == nil
+        semaphore.signal()
+    }
+    semaphore.wait()
+    return launched ? 0 : 3
+}

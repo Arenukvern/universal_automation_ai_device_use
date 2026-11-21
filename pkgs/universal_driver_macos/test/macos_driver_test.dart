@@ -25,6 +25,7 @@ final class FakeBridge
   int typeTextResult = 0;
   final keyPressResults = <String, int>{};
   int scrollResult = 0;
+  bool openUrlBackgroundResult = false;
   BridgeBytesResult screenshotResult = (
     code: 0,
     bytes: Uint8List.fromList([1, 2, 3]),
@@ -394,6 +395,12 @@ final class FakeBridge
     calls.add('activate($pid)');
     lastActivatedPid = pid;
     return activateResult;
+  }
+
+  @override
+  bool openUrlBackground(Uri url) {
+    calls.add('openUrlBackground($url)');
+    return openUrlBackgroundResult;
   }
 
   @override

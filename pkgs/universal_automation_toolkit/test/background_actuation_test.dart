@@ -98,6 +98,14 @@ final class FakeAxDriverBridge implements AxDriverBridge {
   }
 
   @override
+  bool openUrlBackground(Uri url) {
+    calls.add('openUrlBackground($url)');
+    // Default false: the driver falls back to the portable shell path,
+    // which this suite's openUrl seam intercepts anyway.
+    return false;
+  }
+
+  @override
   int launchApp(String bundleId) => 4242;
 
   @override

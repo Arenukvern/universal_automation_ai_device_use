@@ -108,6 +108,16 @@ external int axdrvElementAction(int handle, Pointer<Utf8> action);
 external int axdrvTypeText(Pointer<Utf8> text);
 
 @Native<Int32 Function(Pointer<Utf8>)>(
+  symbol: 'xs_axdrv_open_url_background',
+  assetId: 'package:universal_driver_macos/xs_ax_driver',
+)
+/// Opens the [url] (string form, http/https) in the default handler
+/// without activating it — `NSWorkspace.open` with `activates: false`
+/// and `.withoutActivation`. 0 on success; non-zero means the caller
+/// falls back to the portable shell path.
+external int axdrvOpenUrlBackground(Pointer<Utf8> url);
+
+@Native<Int32 Function(Pointer<Utf8>)>(
   symbol: 'xs_axdrv_key_press',
   assetId: 'package:universal_driver_macos/xs_ax_driver',
 )

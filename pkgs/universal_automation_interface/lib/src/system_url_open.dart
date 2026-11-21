@@ -25,18 +25,27 @@ void validateOpenableUrl(Uri url) {
   }
 }
 
-/// Opens [url] through the platform's default handler (`open` on macOS,
-/// `xdg-open` on Linux, `cmd /c start` on Windows) — the desktop-tier
-/// lowering of `NavigateAction` (ADR 0003). The opened browser is an
-/// untracked surface: the OS owns the process; this call never inspects
-/// or drives it.
+/// The macOS `open` invocation for [url] — exported for tests: `-g`
+/// leads (background, the ADR 0064 no-focus contract), the URL follows.
+/// The executable is always `open`.
+List<String> systemOpenArgs(Uri url) => ['-g', url.toString()];
+
+/// Opens [url] through the platform's default handler (`open -g` on
+/// macOS, `xdg-open` on Linux, `cmd /c start` on Windows) — the
+/// desktop-tier lowering of `NavigateAction` (ADR 0003). The opened
+/// browser is an untracked surface: the OS owns the process; this call
+/// never inspects or drives it.
 ///
-/// The scheme allowlist is checked before anything is spawned. Test
-/// seams inject a recording no-op instead of this function.
+/// macOS uses `open -g`: the background flag is the ADR 0064 contract —
+/// the URL lands in the default browser without activating it, so an
+/// automation navigate never steals the user's focus. Test seams inject
+/// a recording no-op instead of this function.
+///
+/// The scheme allowlist is checked before anything is spawned.
 Future<void> openUrlViaSystem(Uri url) async {
   validateOpenableUrl(url);
   if (Platform.isMacOS) {
-    await _run('open', [url.toString()]);
+    await _run('open', systemOpenArgs(url));
   } else if (Platform.isLinux) {
     await _run('xdg-open', [url.toString()]);
   } else if (Platform.isWindows) {

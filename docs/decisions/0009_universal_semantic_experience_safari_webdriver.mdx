@@ -69,21 +69,36 @@ lazily). Meanwhile `universal_browser_webdriver` already shipped a complete
    ship. The per-OS engine list: Chromium→CDP, Safari→safaridriver,
    Firefox→WebDriver (same scrape), native apps→AX/AT-SPI/UIA.
 
-## Amendment (2026-11-21): the regular-people path
+## Amendment (2026-11-21, final): the zero-activation law
 
-Owner decision the same day: `sudo safaridriver --enable` is a one-time
-edge case regular users will not clear, so the Safari experience must
-**work without it**. The spawn path now degrades **loudly** instead of
-erroring: a failed spawned-session attach records the gate failure and
-the call continues down the OS tier — `navigate` still opens the page
-(system browser), and `app: {name: Safari}` observes/acts over the AX
-tree — with `safariFallback` receipts on every navigate/observe naming
-the upgrade (tracked session, live url, tab addressing, scrape
-snapshots). A **user-configured** `--webdriver` endpoint still fails
-loudly (its owner chose that tier). Cleared on the first successful
-attach. The refuse-not-degrade rule stays intact: degradation is real
-capability loss (no live url, no tab addressing), and the receipts say
-so on every call.
+Owner decisions the same day, two rounds of measurement:
+
+1. **The auto-route NEVER spawns safaridriver.** Measured: safaridriver's
+   failing session attempt **activates Safari** even though the session
+   never opens (bisected — a pinned-OS navigate shows no shift; the spawn
+   chain does; it also leaks a driver process). The default Safari
+   experience is the OS tier + standing `safariOptIn` receipts; the
+   tracked scrape-backed session is **explicit opt-in**
+   (`transport: "webdriver"`, which spawns with a loud typed remedy on
+   gate failure). A user-configured `--webdriver` endpoint stays loud.
+2. **Desktop navigate lowers to the native background open.** Plain
+   `open` activates the browser; `open -g` is measured to LOSE on macOS
+   27.2 (Safari self-activates on the GetURL event); `NSWorkspace.open`
+   with `activates: false` is honored (proven: ZCode→ZCode, zero
+   `didActivate` notifications). The macOS driver tries
+   `xs_axdrv_open_url_background` first and falls back to the portable
+   shell path.
+3. **The background web matrix** (see
+   `docs/evidence/safari-background-2026-11-21/`): AX windows/web are
+   dead in background for ALL browsers (bridge + System Events both see
+   `windowsCount=0`; WebContent pids refuse the kick); CG window
+   metadata gives universal awareness (numbers, TITLES, bounds);
+   ScreenCaptureKit gives real pixel observation of background windows
+   (the pub.dev admin panel captured, settings tree visible) while the
+   `screencapture` CLI refuses offscreen windows. Pixels + the
+   nonactivating lens panel are the legibility/observation layer for
+   every browser and app; page CONTROL in background needs a JS channel
+   (one-time enablers) or an owned webview — the lens's phase two.
 
 ## Non-claims
 

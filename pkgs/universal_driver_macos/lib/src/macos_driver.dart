@@ -96,7 +96,7 @@ class MacosDriver
        // An anchored session observes its target by construction — the
        // focus contract has a reference point before the first walk.
        _observedPid = targetPid,
-       _openUrl = openUrl ?? openUrlViaSystem;
+       _injectedOpenUrl = openUrl;
 
   /// The native bridge seam.
   final AxDriverBridge bridge;
@@ -104,10 +104,23 @@ class MacosDriver
   /// The application every observation binds (`null` = focused app).
   final int? targetPid;
 
+  final Future<void> Function(Uri url)? _injectedOpenUrl;
+
   /// The system-browser navigation seam (ADR 0003): `NavigateAction`
   /// hands the URL to the OS handler — an untracked surface. Tests
-  /// inject a recording no-op; production uses [openUrlViaSystem].
-  final Future<void> Function(Uri url) _openUrl;
+  /// inject a recording no-op. Production default: the native
+  /// background open first (`NSWorkspace`, `activates: false`) — plain
+  /// `open` activates the browser and even `open -g` is measured to
+  /// lose on macOS 27.2 — falling back to the portable shell path when
+  /// the bridge lacks the symbol or refuses.
+  late final Future<void> Function(Uri url) _openUrl =
+      _injectedOpenUrl ?? _backgroundOpenWithFallback;
+
+  Future<void> _backgroundOpenWithFallback(Uri url) async {
+    validateOpenableUrl(url);
+    if (bridge.openUrlBackground(url)) return;
+    await openUrlViaSystem(url);
+  }
 
   /// Maximum tree depth per snapshot.
   final int snapshotDepth;
