@@ -147,6 +147,11 @@ class PubDevCatalog implements PubDevGateway {
     final request = await _client.getUrl(uri);
     request.headers.set(HttpHeaders.acceptHeader, 'application/json');
     final response = await request.close();
+    if (response.statusCode == 404) {
+      // Never published: a first-release package. computeReleaseSet
+      // treats an empty version list as "everything from the workspace".
+      return _cache[packageName] = const [];
+    }
     if (response.statusCode != 200) {
       throw HttpException(
         'pub.dev ${response.statusCode} for $packageName',

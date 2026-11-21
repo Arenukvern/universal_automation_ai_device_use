@@ -10,6 +10,7 @@
 - universal_driver_linux
 - universal_driver_macos
 - universal_driver_windows
+- universal_driver_intents
 - universal_screencast
 - universal_automation_conformance
 - universal_automation_toolkit

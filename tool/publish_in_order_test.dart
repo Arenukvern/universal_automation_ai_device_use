@@ -89,6 +89,8 @@ const _fixForwardPubVersions = <String, List<String>>{
   'universal_driver_linux': ['0.1.0', '0.1.1', '0.2.0', '0.3.0'],
   'universal_driver_macos': ['0.1.0', '0.1.1', '0.2.0', '0.2.1', '0.3.0', '0.4.0'],
   'universal_driver_windows': ['0.1.0', '0.1.1', '0.2.0', '0.3.0'],
+  // First release: never on pub.dev — the empty list is the contract.
+  'universal_driver_intents': [],
   'universal_screencast': ['0.1.0', '0.1.1', '0.1.2', '0.2.0', '0.3.0'],
   'universal_automation_conformance': ['0.1.0', '0.2.0', '0.3.0', '0.3.1'],
   'universal_automation_toolkit': ['0.1.0', '0.1.1', '0.2.0', '0.4.0'],
@@ -217,7 +219,7 @@ void main() {
     );
 
     test(
-      'fix-forward dry-run: 15-package train completes with mocked pub publish',
+      'fix-forward dry-run: 16-package train completes with mocked pub publish',
       () async {
         final root = findWorkspaceRepoRoot();
         final manifestFile = File('${root.path}/.release-please-manifest.test24.json');
@@ -241,7 +243,7 @@ void main() {
           },
         );
         expect(code, 0);
-        expect(published.length, 15);
+        expect(published.length, 16);
       },
     );
 
