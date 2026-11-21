@@ -81,7 +81,7 @@ void main() {
       });
       expect(
         (tools!['result'] as Map<String, Object?>)['tools'],
-        hasLength(13),
+        hasLength(14), // +automation_presence (ADR 0010)
       );
 
       final call = await post(client, port, {

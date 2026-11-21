@@ -166,7 +166,11 @@ void main() {
       'name': 'automation_act',
       'arguments': {'action': 'click', 'name': 'Submit'},
     });
-    expect(payloadOf(response), {'ok': true, 'action': 'click'});
+    expect(payloadOf(response), {
+      'ok': true,
+      'action': 'click',
+      'agentId': 'agent', // no initialize handshake → the fallback id
+    });
     expect(
       fake.inputEvents.map((event) => event['method']),
       contains('Input.dispatchMouseEvent'),
@@ -185,6 +189,7 @@ void main() {
         'ok': true,
         'action': 'evaluate',
         'result': 7,
+        'agentId': 'agent',
       });
     });
 

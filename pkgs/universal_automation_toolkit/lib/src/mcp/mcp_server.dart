@@ -14,6 +14,7 @@ import '../consent/consent_gated_driver.dart';
 import '../consent/os_permission_authorizer.dart';
 import '../plan/checks.dart';
 import '../plan/plan.dart';
+import '../presence/presence_bus.dart';
 import '../plan/steps.dart';
 import '../runner/jobs.dart';
 import '../runner/registry.dart';
@@ -112,6 +113,11 @@ final class ToolkitMcpServer {
   /// Attribution for consent requests this server raises.
   final String consentOrigin;
   final Map<String, Observation> _lastObservations = {};
+  final PresenceBus _presence = PresenceBus();
+
+  /// The MCP client's advertised name (initialize clientInfo) — the
+  /// default agentId when a call passes none (ADR 0010 event plane).
+  String? _clientName;
   final Map<String, _WindowPreviewSession> _previewSessions = {};
   ComputerBind? _computerBind;
   OsPermissionAuthorizer? _osPermissionAuthorizer;
@@ -232,6 +238,11 @@ final class ToolkitMcpServer {
     final requested = params is Map<String, Object?>
         ? params['protocolVersion']
         : null;
+    final clientInfo =
+        params is Map<String, Object?> ? params['clientInfo'] : null;
+    if (clientInfo is Map<Object?, Object?> && clientInfo['name'] is String) {
+      _clientName = clientInfo['name'] as String;
+    }
     final version = mcpSupportedVersions.contains(requested)
         ? requested! as String
         : mcpSupportedVersions.last;
@@ -274,6 +285,7 @@ final class ToolkitMcpServer {
         'automation_preview' => _preview(arguments),
         'automation_computer' => _computer(arguments),
         'automation_list_apps' => _listApps(arguments),
+        'automation_presence' => _presenceStatus(arguments),
         'automation_request_consent' => _requestConsent(arguments),
         'automation_validate_plan' => _validatePlan(arguments),
         'automation_run_plan' => _runPlan(arguments),
@@ -326,11 +338,60 @@ final class ToolkitMcpServer {
     return transport;
   }
 
+  /// The event-plane identity for this call (ADR 0010): an explicit
+  /// `agentId` argument wins, then the MCP clientInfo name from
+  /// `initialize`, then the generic fallback. Transport-independent —
+  /// the same string rides MCP calls, harness actors, and code callers.
+  String _agentId(Map<String, Object?> arguments) {
+    final value = arguments['agentId'];
+    if (value is String && value.isNotEmpty) return value;
+    final client = _clientName;
+    if (client != null && client.isNotEmpty) return client;
+    return 'agent';
+  }
+
+  /// The presence surface key for a session (stable across calls of one
+  /// attachment: transport + binding name).
+  static String _surfaceKey(ResolvedSession session) =>
+      '${session.binding.transport.name}:${session.binding.name}';
+
+  /// Records presence and returns the soft-collision receipt (ADR 0010
+  /// event plane): other agents live on the same surface right now.
+  /// v1 is soft-only — warnings, never refusals.
+  Map<String, Object?> _recordPresence(
+    ResolvedSession session,
+    String agentId,
+    String verb, {
+    String? receipt,
+    (double, double)? pointer,
+  }) {
+    final surface = _surfaceKey(session);
+    _presence.record(
+      agentId,
+      surface,
+      verb: verb,
+      receipt: receipt,
+      pointer: pointer,
+    );
+    final others = _presence.othersOn(agentId, surface);
+    if (others.isEmpty) return const {};
+    return {
+      'agentId': agentId,
+      'presenceWarning': {
+        'kind': 'softOverlap',
+        'agents': [for (final other in others) other.toJson()],
+        'note':
+            'another agent is active on this surface right now (soft '
+            'warning — v1 makes no hard claims; coordinate via '
+            'automation_presence)',
+      },
+    };
+  }
+
   Future<ResolvedSession> _session(
     Map<String, Object?> arguments, {
     String? affinityVerb,
-  }) async {
-    final session = await _attachSession(arguments, affinityVerb: affinityVerb);
+  }) async {    final session = await _attachSession(arguments, affinityVerb: affinityVerb);
     final gate = _consentGate;
     if (gate == null) return session;
     final authorizer = _osPermissionAuthorizer ??= OsPermissionAuthorizer(
@@ -563,6 +624,8 @@ final class ToolkitMcpServer {
 
   Future<Map<String, Object?>> _observe(Map<String, Object?> arguments) async {
     final session = await _session(arguments);
+    final agentId = _agentId(arguments);
+    final presence = _recordPresence(session, agentId, 'observe');
     _applyMacosObservePrefs(session.driver, arguments);
     final snapshot = await session.driver.snapshot();
     final appAnchor = arguments['app'];
@@ -574,11 +637,13 @@ final class ToolkitMcpServer {
           '${session.binding.resolveUri(_overrides) ?? _endpoints[session.binding.transport]}',
       'transport': session.binding.transport.name,
       'url': session.url?.toString(),
+      'agentId': agentId,
       // ADR 0009 amendment receipt: Safari anchored on the OS tier —
       // what works here and what the tracked session would add.
       if (safariAnchored &&
           session.binding.transport == AutomationTransport.osAccessibility)
         'safariOptIn': _safariOptInReceipt,
+      ...presence,
     };
     final viewValue = arguments['view'];
     final at = arguments['at'];
@@ -756,6 +821,7 @@ final class ToolkitMcpServer {
         ? _configuredBrowser()
         : null;
     final session = await _session(arguments, affinityVerb: action);
+    final agentId = _agentId(arguments);
     final profileName = arguments['profile'];
     Map<String, Object?> payload;
     if (profileName == null) {
@@ -767,6 +833,7 @@ final class ToolkitMcpServer {
           arguments,
         ),
         'action': action,
+        'agentId': agentId,
         if (routedBrowser != null)
           'routedTo': {
             'transport': routedBrowser.transport.name,
@@ -831,6 +898,24 @@ final class ToolkitMcpServer {
       payload = {'ok': true, 'action': action, 'behavior': outcome.toJson()};
     }
     payload = _withConsoleTail(payload, action, session.driver);
+    // Event-plane presence (ADR 0010): who acted, where, what. Soft
+    // collision warnings ride the same receipt — never a refusal.
+    payload = {
+      ...payload,
+      ..._recordPresence(
+        session,
+        agentId,
+        action,
+        receipt:
+            'ok: ${payload['ok'] == true} · ${_actReceiptLine(action, arguments)}',
+        pointer: (arguments['x'] is num && arguments['y'] is num)
+            ? (
+                (arguments['x']! as num).toDouble(),
+                (arguments['y']! as num).toDouble(),
+              )
+            : null,
+      ),
+    };
     if (arguments['returnState'] == true) {
       // The act loop's closing read: post-action state through the
       // default view, in the same tool result.
@@ -843,8 +928,58 @@ final class ToolkitMcpServer {
     return payload;
   }
 
-  /// The ADR 0064 actuation ladder: semantic verbs act below the focus
-  /// layer and dispatch directly; a global-event verb refused by the
+  /// One receipt line for the presence record — the lens chip text.
+  static String _actReceiptLine(
+    String action,
+    Map<String, Object?> arguments,
+  ) {
+    switch (action) {
+      case 'navigate':
+        return 'navigate ${arguments['url']}';
+      case 'clickAt':
+        return 'click @ (${arguments['x']}, ${arguments['y']})';
+      case 'click':
+        return 'click ${arguments['name'] ?? arguments['role'] ?? arguments['css'] ?? ''}'.trim();
+      case 'type':
+        final text = '${arguments['text'] ?? ''}';
+        return 'type "${text.length > 24 ? '${text.substring(0, 24)}…' : text}"';
+      case 'setValue':
+        return 'setValue ${arguments['name'] ?? arguments['css'] ?? ''}'.trim();
+      case 'key':
+        return 'key ${arguments['key']}';
+      case 'scroll':
+        return 'scroll ${arguments['direction'] ?? ''} ${arguments['distance'] ?? ''}'.trim();
+      case 'evaluate':
+        return 'evaluate';
+      default:
+      return action;
+    }
+  }
+
+  /// The presence poll (ADR 0010 event plane): tiny structured records —
+  /// never frame bytes. The lens host feeds its overlay from here.
+  Map<String, Object?> _presenceStatus(Map<String, Object?> arguments) {
+    final agentId = arguments['agentId'];
+    if (agentId is String && agentId.isNotEmpty) {
+      final mine = _presence.of(agentId);
+      return {
+        'agentId': agentId,
+        if (mine != null) ...{
+          'surface': mine.surface,
+          'record': mine.toJson(),
+          'others': [
+            for (final other in _presence.othersOn(agentId, mine.surface))
+              other.toJson(),
+          ],
+        },
+      };
+    }
+    return {
+      'agents': [for (final record in _presence.all()) record.toJson()],
+    };
+  }
+
+  /// The ADR 0064 actuation ladder: semantic verbs act below the focus  /// layer and dispatch directly; a global-event verb refused by the
   /// focus contract escalates ONLY when the caller explicitly asked
   /// (`foreground: true`) — activate the anchor, retry once, and record
   /// `focusContract: "activated"` so the cost stays visible. Default is
@@ -1042,7 +1177,24 @@ final class ToolkitMcpServer {
           : (kind, title) => authorizer.require(kind, title: title),
     );
     _computerBind = result.bind;
-    final payload = Map<String, Object?>.from(result.payload);
+    var payload = Map<String, Object?>.from(result.payload);
+    // Event-plane presence (ADR 0010): the computer loop is a first-class
+    // agent surface — same soft-collision receipt as automation_act.
+    payload = {
+      ...payload,
+      ..._recordPresence(
+        session,
+        _agentId(arguments),
+        action,
+        receipt: 'computer $action',
+        pointer: (arguments['x'] is num && arguments['y'] is num)
+            ? (
+                (arguments['x']! as num).toDouble(),
+                (arguments['y']! as num).toDouble(),
+              )
+            : null,
+      ),
+    };
     final attachImage = arguments['image'] != false;
     if (attachImage && result.image != null) {
       payload['_imageContent'] = {
@@ -1495,6 +1647,13 @@ final class ToolkitMcpServer {
   /// The tool descriptors (name, description, JSON Schema input).
   static List<Map<String, Object?>> toolDescriptors() {
     final transportOverride = {
+      'agentId': {
+        'type': 'string',
+        'description':
+            'Event-plane identity for this call (ADR 0010): whose cursor '
+            'the lens shows and whom receipts name. Defaults to the MCP '
+            'clientInfo name; a plain string works for code callers.',
+      },
       'transport': {
         'type': 'string',
         'enum': ['cdp', 'webdriver', 'osAccessibility', 'vmService'],
@@ -1910,6 +2069,27 @@ final class ToolkitMcpServer {
         {
           'type': 'object',
           'properties': {...transportOverride},
+        },
+      ),
+      tool(
+        'automation_presence',
+        'Read the event plane (ADR 0010): who is acting on which surface '
+            'right now — per-agent surface key, pointer, last verb, last '
+            'receipt line, timestamp. Tiny structured JSON (KB-scale, '
+            'never frame bytes): the lens host polls this to draw agent '
+            'pointers and labels. Collisions are soft warnings only in '
+            'v1 — this verb never claims or reserves a surface.',
+        {
+          'type': 'object',
+          'properties': {
+            'agentId': {
+              'type': 'string',
+              'description':
+                  'Filter to one agent: returns its record plus the '
+                  'others currently on the same surface. Omit for all '
+                  'records (oldest update first).',
+            },
+          },
         },
       ),
       tool(

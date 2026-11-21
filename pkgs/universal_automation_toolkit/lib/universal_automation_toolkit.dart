@@ -15,6 +15,7 @@ export 'src/composition/desktop_os_factory.dart';
 export 'src/consent/consent_gated_driver.dart';
 export 'src/mcp/mcp_server.dart';
 export 'src/plan/checks.dart';
+export 'src/presence/presence_bus.dart';
 export 'src/plan/intents.dart';
 export 'src/plan/plan.dart';
 export 'src/plan/steps.dart';
