@@ -1,10 +1,12 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:universal_automation_interface/universal_automation_interface.dart';
 
 import 'driver_bridge.dart';
 import 'macos_app.dart';
+import 'observation_diagnosis.dart';
 
 /// The host refuses to answer AX queries until the user grants
 /// Accessibility (System Settings → Privacy & Security). Fixable
@@ -38,6 +40,43 @@ final class ScreenRecordingPermissionRequiredException
 
   @override
   String get kind => 'permissionRequired';
+}
+
+/// The capture API produced no image (native code 2) although the Screen
+/// Recording preflight passed and the target exists. Neither a missing
+/// grant ([ScreenRecordingPermissionRequiredException]) nor an unknown
+/// window: on macOS 27.2 this state was measured as bound to the
+/// EXECUTABLE'S FILE IDENTITY. The privacy daemon answers `Allowed`, a
+/// byte-identical copy of the same binary at a new inode captures, and a
+/// hard link to the refused file still does not — so the route out is a
+/// new file, not a permission prompt or a code change.
+final class CaptureRefusedException extends AutomationException {
+  /// Creates the exception for [operation] (`screenshot`, `window
+  /// screenshot`).
+  CaptureRefusedException(this.operation, {this.code = 2})
+    : super(
+        '$operation produced no image (native code $code) although the '
+        'Screen Recording preflight passed',
+        details: {
+          'code': code,
+          'preflight': 'passed',
+          'executable': Platform.resolvedExecutable,
+          'remedy':
+              "the refusal follows this executable's file identity: "
+              'rebuild to a NEW output directory and relaunch from the '
+              'new file (a rebuild that overwrites the same file keeps '
+              'the refused identity)',
+        },
+      );
+
+  /// The capture operation that failed.
+  final String operation;
+
+  /// The native code the bridge returned.
+  final int code;
+
+  @override
+  String get kind => 'captureRefused';
 }
 
 /// [AutomationDriver] over the macOS accessibility tree (AXUIElement) and
@@ -131,9 +170,13 @@ class MacosDriver
   /// Web-first AX walk for browser hosts (ADR 0065).
   bool preferWebContent;
 
-  /// Walk metadata from the latest snapshot root (ADR 0065).
+  /// Walk metadata from the latest snapshot root (ADR 0065) plus what
+  /// the walked tree says about the application's windows
+  /// ([describeWalk]). The window server's view is a separate read:
+  /// [windowExposure].
   Map<String, Object?>? get lastWalkMeta {
-    final roots = _lastSnapshot?.roots;
+    final snapshot = _lastSnapshot;
+    final roots = snapshot?.roots;
     if (roots == null || roots.isEmpty) return null;
     final attrs = roots.first.attributes;
     if (attrs['uaWebRootFound'] == null) return null;
@@ -143,7 +186,27 @@ class MacosDriver
       'webTrimmed': attrs['uaWebTrimmed'] == 'true',
       if (attrs['uaWebRootRole'] != null) 'webRootRole': attrs['uaWebRootRole'],
       if (attrs['uaWebRootName'] != null) 'webRootName': attrs['uaWebRootName'],
+      ...describeWalk(snapshot!),
     };
+  }
+
+  /// The window server's view of [pid] — how many windows it holds and
+  /// how many are on screen. `null` when the bridge cannot list off-screen
+  /// windows (a custom bridge) or the listing failed; an absent value is
+  /// never turned into "no window".
+  Future<Map<String, Object?>?> windowExposure(int pid) async {
+    _ensureOpen();
+    try {
+      final windows = await this.windows(pid: pid, onScreenOnly: false);
+      return {
+        'appWindows': windows.length,
+        'windowsOnScreen': windows
+            .where((window) => window.onScreen == true)
+            .length,
+      };
+    } on AutomationException {
+      return null;
+    }
   }
 
   bool _closed = false;
@@ -377,9 +440,7 @@ class MacosDriver
       windowId: windowId,
       maxPx: maxPx ?? 0,
     );
-    if (result.code == 2) {
-      throw ElementNotFoundException('window', 'screenshot #$windowId');
-    }
+    if (result.code == 2) await _noImage(windowId, 'window screenshot');
     return _capturedBytes(result, 'window screenshot');
   }
 
@@ -552,7 +613,15 @@ class MacosDriver
       preferWebContent: preferWebContent ? 1 : 0,
     );
     if (result.code == 7) {
-      throw ElementNotFoundException('application', 'snapshot pid=$pid');
+      // No accessibility server answered for this pid: the process is
+      // gone (a stale pid after the application restarted), or it is not
+      // an AX-capable app, or it is not responding. Never a one-node
+      // tree that reads as "an application with nothing in it".
+      throw ElementNotFoundException(
+        'application',
+        'snapshot pid=$pid (no accessibility server answered: the process '
+        'is gone, restarted under a new pid, or not responding)',
+      );
     }
     final snapshot = _snapshotFrom(result);
     _observedPid = pid;
@@ -908,7 +977,7 @@ class MacosDriver
                 quality: quality,
               );
         if (windowId != null && result.code == 2) {
-          throw ElementNotFoundException('window', 'screenshot #$windowId');
+          await _noImage(windowId, 'window screenshot');
         }
         return _capturedBytes(
           result,
@@ -923,7 +992,7 @@ class MacosDriver
         ? bridge.screenshotPng(maxPx: maxPx)
         : bridge.screenshotWindowPng(windowId: windowId, maxPx: maxPx);
     if (windowId != null && result.code == 2) {
-      throw ElementNotFoundException('window', 'screenshot #$windowId');
+      await _noImage(windowId, 'window screenshot');
     }
     return _capturedBytes(
       result,
@@ -932,15 +1001,42 @@ class MacosDriver
   }
 
   /// Maps the capture bridge's error codes onto the family's typed
-  /// exceptions (10 = the Screen Recording grant is missing).
+  /// exceptions: 10 = the Screen Recording grant is missing, 2 = no
+  /// image although the preflight passed ([CaptureRefusedException]).
   Uint8List _capturedBytes(BridgeBytesResult result, String operation) {
     if (result.code == 10) {
       throw const ScreenRecordingPermissionRequiredException();
+    }
+    if (result.code == 2) {
+      throw CaptureRefusedException(operation);
     }
     if (result.code != 0) {
       throw ProtocolException('$operation failed', code: result.code);
     }
     return result.bytes;
+  }
+
+  /// Native code 2 on a window capture is "no image". It means an
+  /// unknown window only when the window server holds no such window; a
+  /// window that exists but yields no image is a refused capture and is
+  /// reported as one — an off-Space window still captures, so "hidden"
+  /// is never the explanation.
+  Future<Never> _noImage(int windowId, String operation) async {
+    final known = (await _windowsForLookup())
+        .any((candidate) => candidate.windowId == windowId);
+    if (known) throw CaptureRefusedException(operation);
+    throw ElementNotFoundException('window', 'screenshot #$windowId');
+  }
+
+  /// Every window the bridge can name — off-Space and hidden ones
+  /// included when the bridge lists them; a bridge without that
+  /// capability contributes only its on-screen list.
+  Future<List<MacosWindow>> _windowsForLookup() async {
+    try {
+      return await windows(onScreenOnly: false);
+    } on DriverUnsupportedException {
+      return windows();
+    }
   }
 
   @override
@@ -972,9 +1068,11 @@ class MacosDriver
     return pid;
   }
 
+  /// Resolves [windowId] across every window the bridge can name, so a
+  /// window discovered off-Space stays addressable for capture and
+  /// window-local clicks.
   Future<MacosWindow> _windowById(int windowId) async {
-    final anchorPid = targetPid ?? _observedPid;
-    final windows = await this.windows(pid: anchorPid ?? 0);
+    final windows = await _windowsForLookup();
     for (final candidate in windows) {
       if (candidate.windowId == windowId) return candidate;
     }
@@ -1066,16 +1164,19 @@ class MacosDriver
     required int clickCount,
   }) async {
     final anchorPid = targetPid ?? _observedPid;
-    final windows = await this.windows(pid: anchorPid ?? 0);
     MacosWindow? window;
-    for (final candidate in windows) {
+    for (final candidate in await _windowsForLookup()) {
       if (candidate.windowId == windowId) {
         window = candidate;
         break;
       }
     }
-    if (window == null || window.bounds == null) {
+    // An anchored session addresses only its own application's windows.
+    if (window == null || (anchorPid != null && window.pid != anchorPid)) {
       throw ElementNotFoundException('window', '#$windowId');
+    }
+    if (window.bounds == null) {
+      throw ElementNotFoundException('window', 'bounds #$windowId');
     }
     final bounds = window.bounds!;
     final screenX = bounds.left + x;

@@ -113,6 +113,18 @@ Owner decisions the same day, two rounds of measurement:
   `AXManualAccessibility` + `AXEnhancedUserInterface`) exists; background
   Chromium may still report `uaWebRootFound: false` on the FIRST observe
   (tree materializes asynchronously) — reobserve, don't retry the kick.
+- Amended 2026-11-23 (macOS 27.2, an Electron app under Stage Manager):
+  the kick cannot expose a HIDDEN window. A window on another Space,
+  staged away or minimized leaves the accessibility tree entirely (no
+  AXWindow at all, only the menu bar); a visible window is a shell of
+  empty groups until its tree materializes; `AXManualAccessibility` reads
+  back false on Electron either way, so the kick's own receipt does not
+  predict the tree. `automation_observe` therefore answers a `diagnosis`
+  (`windowOffScreen`, `windowNotExposed`, `windowTreeEmpty`,
+  `noWindowOpen`, `ok`) built from the walked tree plus the window
+  server's view, and `listWindows` reports the windows it left off screen.
+  Not measured: the tree's materialization latency (only that it exceeds
+  1.5 s and completes within minutes while the window is visible).
 - E2E without the gate (2026-11-21): pub.dev package page → Admin panel
   driven through the AOT build over the OS tier, receipts reporting the
   fallback — see docs/evidence for the run record.

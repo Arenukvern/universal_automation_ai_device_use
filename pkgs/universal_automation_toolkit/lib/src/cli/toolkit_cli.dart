@@ -9,6 +9,7 @@ import 'package:universal_driver_macos/universal_driver_macos.dart';
 
 import '../capture/capture_request.dart';
 import '../composition/desktop_os_factory.dart';
+import '../mcp/http_footprint.dart';
 import '../mcp/mcp_server.dart' as mcp;
 import '../plan/checks.dart';
 import '../plan/plan.dart';
@@ -30,6 +31,10 @@ const exitFailure = 1;
 
 /// Exit code: usage or input error.
 const exitUsage = 2;
+
+/// Exit code: `serve --http` stopped because physical footprint crossed
+/// the cap. Same value as [exitFootprintCap].
+const exitHttpFootprintCap = exitFootprintCap;
 
 /// Runs the `universal-automation` CLI; returns the process exit code.
 Future<int> runToolkitCli(List<String> arguments) async {
@@ -465,6 +470,12 @@ Future<int> _dispatch(List<String> arguments) async {
           'Serve MCP over loopback HTTP (POST /mcp) on this port instead '
           'of stdio; the connector URL is http://127.0.0.1:<port>/mcp.',
     )
+    ..addFlag(
+      'install-http-agent',
+      help:
+          'Write a user LaunchAgent plist for `serve --os --http <port>` '
+          'and exit. Does not load the agent. Requires a fixed --http port.',
+    )
     ..addOption(
       'jobs-dir',
       help:
@@ -536,10 +547,32 @@ Future<int> _dispatch(List<String> arguments) async {
         for (final entry in command['set'] as List<String>)
           if (entry.contains('=')) entry.split('=')[0]: entry.split('=')[1],
       };
+      if (command['install-http-agent'] == true && httpPort == null) {
+        throw const UsageException(
+          '--install-http-agent needs a fixed --http port',
+        );
+      }
       if (httpPort != null) {
         final port = int.tryParse(httpPort);
         if (port == null || port < 0 || port > 65535) {
           throw UsageException('--http must be a TCP port (got $httpPort)');
+        }
+        if (command['install-http-agent'] == true) {
+          if (port == 0) {
+            throw const UsageException(
+              '--install-http-agent needs a fixed --http port',
+            );
+          }
+          final plist = writeHttpLaunchAgent(port: port);
+          stderr.writeln(
+            jsonEncode({
+              'ok': true,
+              'plist': plist.path,
+              'loaded': false,
+              'launchctl': 'launchctl load ${plist.path}',
+            }),
+          );
+          return exitOk;
         }
         final httpServer = await mcp.startMcpHttp(
           port: port,
@@ -558,8 +591,25 @@ Future<int> _dispatch(List<String> arguments) async {
             'url': 'http://127.0.0.1:${httpServer.port}/mcp',
           }),
         );
-        // Serve until the client terminates the process.
-        await Completer<void>().future;
+        // Serve until the client terminates the process, or until the
+        // physical footprint crosses the cap and a fresh process should
+        // take the port.
+        try {
+          await watchHttpFootprint(
+            capBytes: httpFootprintCapBytes(),
+            readFootprintBytes: physicalFootprintBytes,
+          );
+        } on FootprintCapExceeded catch (error) {
+          stderr.writeln(
+            jsonEncode({
+              'reason': 'footprint_cap',
+              'footprintBytes': error.footprintBytes,
+              'capBytes': error.capBytes,
+            }),
+          );
+          await httpServer.close(force: true);
+          return exitHttpFootprintCap;
+        }
       }
       await mcp.serveMcpStdio(
         endpoints: endpoints,

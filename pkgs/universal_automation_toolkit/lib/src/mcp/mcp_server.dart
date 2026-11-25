@@ -300,10 +300,17 @@ final class ToolkitMcpServer {
       // Tool-level automation failures are results with isError, not
       // protocol errors (MCP contract). Details survive the boundary
       // (ADR 0003): the prose block stays first, a JSON block carries
-      // kind + structured details (remedies, pids, violations).
+      // kind + structured details (remedies, pids, violations). The
+      // protocol code rides too: `{"kind":"protocol"}` alone left the
+      // agent unable to tell a refused capture from any other failure.
       throw McpToolError(
         '${error.kind}: ${error.message}',
-        details: {'kind': error.kind, ...error.details},
+        details: {
+          'kind': error.kind,
+          if (error case ProtocolException(:final code?))
+            if (!error.details.containsKey('code')) 'code': code,
+          ...error.details,
+        },
       );
     }
     // A screenshot with `image: true` rides as a second content block;
@@ -592,8 +599,17 @@ final class ToolkitMcpServer {
     return null;
   }
 
-  /// Stops the lazily spawned Safari driver process. Idempotent.
+  /// Cancels window-preview timers. Idempotent.
+  void cancelPreviews() {
+    for (final session in _previewSessions.values) {
+      session.timer?.cancel();
+    }
+    _previewSessions.clear();
+  }
+
+  /// Stops preview timers and the lazily spawned Safari driver. Idempotent.
   Future<void> dispose() async {
+    cancelPreviews();
     await _sessions.detachAll();
     await _safariEndpoint?.stop();
     _safariEndpoint = null;
@@ -650,13 +666,10 @@ final class ToolkitMcpServer {
     if (viewValue == null && at is! Map<Object?, Object?>) {
       // No view, no grounding point: the raw tree (counts + full
       // snapshot JSON).
-      final macosMeta = session.driver is MacosDriver
-          ? (session.driver as MacosDriver).lastWalkMeta
-          : null;
       return {
         ...base,
         'snapshot': snapshot.toJson(),
-        if (macosMeta != null) 'walkMeta': macosMeta,
+        ...await _macosWalk(session.driver, snapshot),
       };
     }
     // A view asked: the rendered observation + ref index replace the
@@ -671,13 +684,10 @@ final class ToolkitMcpServer {
     final key = session.binding.name;
     final previous = arguments['diff'] == true ? _lastObservations[key] : null;
     _lastObservations[key] = observation;
-    final macosMeta = session.driver is MacosDriver
-        ? (session.driver as MacosDriver).lastWalkMeta
-        : null;
     return {
       ...base,
       'view': observation.toJson(),
-      if (macosMeta != null) 'walkMeta': macosMeta,
+      ...await _macosWalk(session.driver, snapshot),
       if (previous != null) 'delta': observation.diff(previous).render(),
       if (at is Map<Object?, Object?> && at['x'] is num && at['y'] is num)
         'at': _groundedAt(
@@ -685,6 +695,30 @@ final class ToolkitMcpServer {
           (at['x']! as num).toDouble(),
           (at['y']! as num).toDouble(),
         ),
+    };
+  }
+
+  /// The macOS walk metadata merged with the window server's view of the
+  /// observed application, plus a named `diagnosis` when the walk offers
+  /// nothing to act on (a window on another Space, a Chromium shell whose
+  /// tree has not materialized). A menu-bar-only walk used to arrive with
+  /// no word about why; `{'state': 'ok'}` is the healthy answer. Empty
+  /// for every other driver.
+  Future<Map<String, Object?>> _macosWalk(
+    AutomationDriver driver,
+    Snapshot snapshot,
+  ) async {
+    if (driver is! MacosDriver) return const {};
+    final meta = driver.lastWalkMeta;
+    if (meta == null) return const {};
+    final walkedPid = snapshot.roots.isEmpty
+        ? null
+        : int.tryParse(snapshot.roots.first.attributes['pid'] ?? '');
+    final pid = walkedPid ?? driver.targetPid;
+    final exposure = pid == null ? null : await driver.windowExposure(pid);
+    return {
+      'walkMeta': {...meta, ...?exposure},
+      'diagnosis': diagnoseObservation(walkMeta: meta, exposure: exposure),
     };
   }
 
@@ -1324,6 +1358,26 @@ final class ToolkitMcpServer {
     };
   }
 
+  /// Every window the macOS bridge can name, off-Space ones included. A
+  /// custom bridge without that capability answers with its on-screen
+  /// list (visibility then stays unknown, and nothing is reported as
+  /// off screen).
+  static Future<List<OsWindowRecord>> _allWindows(
+    MacosDriver macos,
+    int pid,
+  ) async {
+    try {
+      return await macos.windows(pid: pid, onScreenOnly: false);
+    } on DriverUnsupportedException {
+      return macos.windows(pid: pid);
+    }
+  }
+
+  /// Whether [window] is known to be on the current Space; an unknown
+  /// visibility is never read as off screen.
+  static bool _isOnScreen(OsWindowRecord window) =>
+      window is! MacosWindow || window.onScreen != false;
+
   Future<Map<String, Object?>> _screenshot(
     Map<String, Object?> arguments,
   ) async {
@@ -1339,7 +1393,22 @@ final class ToolkitMcpServer {
         );
       }
       final pid = arguments['pid'] is int ? arguments['pid']! as int : 0;
-      final windows = await (driver as OsWindowCapture).windows(pid: pid);
+      final onScreenOnly = arguments['onScreenOnly'] != false;
+      // The macOS bridge names off-Space and hidden windows too: read the
+      // full list once, answer the slice the caller asked for, and always
+      // say how many were left out. An on-screen-only answer used to read
+      // as "this application has no window" for a window on another
+      // Space — the wrong conclusion from a correct list.
+      final List<OsWindowRecord> known;
+      if (driver case final MacosDriver macos) {
+        known = await _allWindows(macos, pid);
+      } else {
+        known = await (driver as OsWindowCapture).windows(pid: pid);
+      }
+      final offScreen = known.where((window) => !_isOnScreen(window)).length;
+      final windows = onScreenOnly
+          ? known.where(_isOnScreen).toList(growable: false)
+          : known;
       return {
         'windows': [
           for (final window in windows)
@@ -1354,8 +1423,19 @@ final class ToolkitMcpServer {
                   'width': window.bounds!.width,
                   'height': window.bounds!.height,
                 },
+              if (window case final MacosWindow own when own.onScreen != null)
+                'onScreen': own.onScreen,
             },
         ],
+        'onScreenOnly': onScreenOnly,
+        if (onScreenOnly && offScreen > 0) 'offScreenWindows': offScreen,
+        if (onScreenOnly && offScreen > 0)
+          'note':
+              '$offScreen window(s) of '
+              '${pid == 0 ? 'these applications' : 'pid $pid'} are off '
+              'screen (another Space, Stage Manager, minimized, hidden) '
+              'and are not listed: pass onScreenOnly: false — they still '
+              'capture and click by windowId',
       };
     }
 
@@ -1718,7 +1798,12 @@ final class ToolkitMcpServer {
             'Pass `view` (identifierPrefix/subtreeOf/fields/maxNodes/panes) '
             'to get a rendered, ref-stable observation instead of the raw '
             'tree; pass `diff: true` to also get +/-/~ rows against the '
-            'session\'s previous viewed observation.',
+            'session\'s previous viewed observation. On the macOS tier '
+            'read `diagnosis` before concluding anything from an empty or '
+            'menu-only tree: it names the state (a window on another '
+            'Space leaves the tree entirely; a visible Chromium/Electron '
+            'window is an empty shell until its tree materializes) and '
+            'the route out — an absent window is not a closed window.',
         {
           'type': 'object',
           'properties': {
@@ -1933,14 +2018,31 @@ final class ToolkitMcpServer {
             'windowId': {
               'type': 'integer',
               'description':
-                  'Capture this window instead of the display '
-                  '(OS tier; discover ids via listWindows)',
+                  'Capture this window instead of the display (OS tier; '
+                  'discover ids via listWindows). A window on another '
+                  'Space or hidden still captures.',
             },
             'listWindows': {
               'type': 'boolean',
               'description':
-                  'List capturable windows (OS tier) instead '
-                  'of capturing',
+                  'List capturable windows (OS tier) instead of '
+                  'capturing. Lists ON-SCREEN windows only by default and '
+                  'reports how many are off screen: a window on another '
+                  'Space, staged away, minimized or hidden is not a '
+                  'missing window — pass onScreenOnly: false to see it.',
+            },
+            'pid': {
+              'type': 'integer',
+              'description':
+                  'With listWindows: only the windows of this application '
+                  '(0 = every regular application).',
+            },
+            'onScreenOnly': {
+              'type': 'boolean',
+              'description':
+                  'With listWindows: false also lists windows on other '
+                  'Spaces and hidden ones (each carries an onScreen '
+                  'flag). Default true.',
             },
             'image': {
               'type': 'boolean',
@@ -2309,7 +2411,25 @@ Future<void> serveMcpStdio({
 /// Loopback only. For remote clients (e.g. the ChatGPT connector, which
 /// requires a public HTTPS origin) front it with a tunnel deliberately —
 /// the surface can drive real UIs.
-Future<HttpServer> startMcpHttp({
+/// Loopback MCP server plus the toolkit it disposes when the process stops.
+final class McpHttpServer {
+  McpHttpServer(this._http, this._toolkit);
+
+  final HttpServer _http;
+  final ToolkitMcpServer _toolkit;
+
+  /// Bound loopback port.
+  int get port => _http.port;
+
+  /// Cancels preview timers, disposes drivers, and closes the socket.
+  Future<void> close({bool force = false}) async {
+    _toolkit.cancelPreviews();
+    await _toolkit.dispose();
+    await _http.close(force: force);
+  }
+}
+
+Future<McpHttpServer> startMcpHttp({
   required int port,
   Uri? defaultEndpoint,
   Map<AutomationTransport, Uri> endpoints = const {},
@@ -2332,7 +2452,7 @@ Future<HttpServer> startMcpHttp({
   );
   final httpServer = await HttpServer.bind(InternetAddress.loopbackIPv4, port);
   httpServer.listen((request) => _handleHttpMessage(server, request));
-  return httpServer;
+  return McpHttpServer(httpServer, server);
 }
 
 Future<void> _handleHttpMessage(

@@ -200,11 +200,14 @@ For an installed MCP client, use `plugin/mcp.json` as the template. Prefer
 executable. Keep `serve --os` for desktop automation. The AOT bundle is the
 recommended route for the native tier because it carries linked native assets.
 
-`plugin/install.sh` runs `dart pub get`, builds with
-`dart build cli`, then links the resulting binary into `~/.local/bin` (or
-`UNIVERSAL_AUTOMATION_BIN_DIR`). It does not install a source-mode fallback
-when the build produces no binary; correct the build first. For source
-development, run from `pkgs/universal_automation_toolkit`:
+`plugin/install.sh` runs `dart pub get`, builds with `dart build cli` into a
+NEW `build/cli-<timestamp>/` directory, links the resulting binary into
+`~/.local/bin` (or `UNIVERSAL_AUTOMATION_BIN_DIR`), then proves the new file
+can capture. Never rebuild over a bundle that a `serve` process still runs
+from, and never treat a `captureRefused` error as a permission problem — see
+"macOS: a window you cannot see" below. It does not install a source-mode
+fallback when the build produces no binary; correct the build first. For
+source development, run from `pkgs/universal_automation_toolkit`:
 
 ```bash
 dart run bin/universal_automation.dart serve --os
@@ -234,6 +237,41 @@ the toolkit or its native driver.
 - For hermetic tests, compose against the family's fake CDP server
   (`package:universal_browser_cdp/universal_browser_cdp_testing.dart`).
 
+## macOS: a window you cannot see (measured 2026-11-23, macOS 27.2)
+
+An app whose window is not in front of you is the normal case, not a
+failure. Before concluding "it has no window", read what the tools say:
+
+- **Read `diagnosis` on every `automation_observe`** before trusting an
+  empty or menu-only tree. `windowOffScreen` — the window exists on
+  another Space, under Stage Manager, minimized or hidden; raise it
+  (`automation_act` with `foreground: true` on a harmless verb for that
+  app) and observe again. `windowNotExposed` / `windowTreeEmpty` — the
+  window is visible but Chromium/Electron has not materialized its tree
+  yet: observe again. `noWindowOpen` — the window server really holds no
+  window. `ok` — there is something to act on. A hidden window leaves the
+  accessibility tree entirely; the assistive kick cannot change that.
+- **`listWindows` lists on-screen windows only by default** and answers
+  `offScreenWindows: N` with a note when it left some out. Pass
+  `onScreenOnly: false` (with `pid`) to name them; a hidden window still
+  captures and clicks by `windowId`. An empty default list is not "no
+  window".
+- **A window that has never been shown captures as a black frame** — the
+  app has not painted it. Raise it once.
+- **`captureRefused`** (no image although the Screen Recording preflight
+  passed) is bound to the executable's file identity, not to permissions
+  or code: the privacy daemon answers Allowed, a hard link to the same
+  file still fails, a byte-identical copy at a new inode captures. Re-run
+  `plugin/install.sh` (it builds a new file); a rebuild into the same
+  path keeps the refused identity.
+- `elementNotFound … no accessibility server answered` on `observe` means
+  the pid is gone — the app restarted. List apps again.
+- **`click` returning `ok` means macOS accepted the AXPress**, not that
+  the app did anything: verify with `returnState` or a fresh observe.
+  Menu items of a closed status-bar menu are the common no-effect case.
+- A locked screen (`CGSSessionScreenIsLocked`) or a sleeping display
+  blocks every UI run: nothing renders and nobody sees the result. Ask
+  the user to unlock instead of driving behind the lock screen.
 
 ## Background browser without CDP (macOS, ADR 0065)
 

@@ -314,24 +314,38 @@ private func ensureAppRegistered() {
     NSApplication.shared.setActivationPolicy(.prohibited)
 }
 
+// Each C ABI entry drains an autorelease pool before returning.
+// The CLI touches NSApplication and does not run a Cocoa run loop,
+// so Accessibility and AppKit temporaries would otherwise live for
+// the process. strdup'd results outlive the pool. The one-time
+// version string is still a deliberate malloc.
 @_cdecl("xs_axdrv_version")
 public func xs_axdrv_version() -> UnsafePointer<CChar>? {
-    // Deliberate one-time leak of a short constant; callers never free it.
-    let copy = strdup("xs-ax-driver/1")
-    return UnsafePointer(copy)
+    autoreleasepool { () -> UnsafePointer<CChar>? in
+        // Deliberate one-time leak of a short constant; callers never free it.
+        let copy = strdup("xs-ax-driver/1")
+        return UnsafePointer(copy)
+
+    }
 }
 
 @_cdecl("xs_axdrv_ax_trusted")
 public func xs_axdrv_ax_trusted() -> Bool {
-    AXIsProcessTrusted()
+    autoreleasepool { () -> Bool in
+        AXIsProcessTrusted()
+
+    }
 }
 
 /// Prompts with the system Accessibility consent dialog when untrusted.
 @_cdecl("xs_axdrv_request_trust")
 public func xs_axdrv_request_trust() -> Bool {
-    AXIsProcessTrustedWithOptions(
-        [kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary
-    )
+    autoreleasepool { () -> Bool in
+        AXIsProcessTrustedWithOptions(
+            [kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary
+        )
+
+    }
 }
 
 /// Serializes the focused application's accessibility tree to JSON
@@ -342,32 +356,35 @@ public func xs_axdrv_snapshot_json(
     _ maxNodes: Int32,
     _ outJson: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
 ) -> Int32 {
-    guard let outJson, maxDepth > 0, maxNodes > 0 else { return 1 }
-    guard AXIsProcessTrusted() else { return 10 }
-    registry.reset()
-    var raw: CFTypeRef?
-    let code = AXUIElementCopyAttributeValue(
-        systemWide(), kAXFocusedApplicationAttribute as CFString, &raw
-    )
-    guard code == .success, let app = raw as! AXUIElement? else {
-        // Raw negative AXError code; 2 reserved for "nothing focused".
-        return code == .cannotComplete ? 3 : (code == .noValue ? 2 : Int32(code.rawValue))
+    autoreleasepool { () -> Int32 in
+        guard let outJson, maxDepth > 0, maxNodes > 0 else { return 1 }
+        guard AXIsProcessTrusted() else { return 10 }
+        registry.reset()
+        var raw: CFTypeRef?
+        let code = AXUIElementCopyAttributeValue(
+            systemWide(), kAXFocusedApplicationAttribute as CFString, &raw
+        )
+        guard code == .success, let app = raw as! AXUIElement? else {
+            // Raw negative AXError code; 2 reserved for "nothing focused".
+            return code == .cannotComplete ? 3 : (code == .noValue ? 2 : Int32(code.rawValue))
+        }
+        var appPid: pid_t = 0
+        AXUIElementGetPid(app, &appPid)
+        let preferWeb = isBrowserPid(appPid)
+        var tree = snapshotTree(app, maxDepth: Int(maxDepth), maxNodes: Int(maxNodes), preferWebContent: preferWeb)
+        // The observed pid rides on the root (string attribute): the Dart
+        // focus contract compares it against the frontmost app before any
+        // global-event dispatch (ADR 0064).
+        if var attrs = tree["attributes"] as? [String: Any] {
+            attrs["pid"] = String(appPid)
+            tree["attributes"] = attrs
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: tree),
+              let json = String(data: data, encoding: .utf8)
+        else { return 3 }
+        return strdupOut(json, outJson)
+
     }
-    var appPid: pid_t = 0
-    AXUIElementGetPid(app, &appPid)
-    let preferWeb = isBrowserPid(appPid)
-    var tree = snapshotTree(app, maxDepth: Int(maxDepth), maxNodes: Int(maxNodes), preferWebContent: preferWeb)
-    // The observed pid rides on the root (string attribute): the Dart
-    // focus contract compares it against the frontmost app before any
-    // global-event dispatch (ADR 0064).
-    if var attrs = tree["attributes"] as? [String: Any] {
-        attrs["pid"] = String(appPid)
-        tree["attributes"] = attrs
-    }
-    guard let data = try? JSONSerialization.data(withJSONObject: tree),
-          let json = String(data: data, encoding: .utf8)
-    else { return 3 }
-    return strdupOut(json, outJson)
 }
 
 /// Hit-tests the element at (x, y) across all applications and serializes
@@ -378,19 +395,22 @@ public func xs_axdrv_element_at_position_json(
     _ y: Double,
     _ outJson: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
 ) -> Int32 {
-    guard let outJson else { return 1 }
-    guard AXIsProcessTrusted() else { return 10 }
-    registry.reset()
-    var raw: AXUIElement?
-    let code = AXUIElementCopyElementAtPosition(systemWide(), Float(x), Float(y), &raw)
-    guard code == .success, let element = raw else {
-        return code == .noValue ? 4 : Int32(code.rawValue)
+    autoreleasepool { () -> Int32 in
+        guard let outJson else { return 1 }
+        guard AXIsProcessTrusted() else { return 10 }
+        registry.reset()
+        var raw: AXUIElement?
+        let code = AXUIElementCopyElementAtPosition(systemWide(), Float(x), Float(y), &raw)
+        guard code == .success, let element = raw else {
+            return code == .noValue ? 4 : Int32(code.rawValue)
+        }
+        let node = nodeDict(element)
+        guard let data = try? JSONSerialization.data(withJSONObject: node),
+              let json = String(data: data, encoding: .utf8)
+        else { return 3 }
+        return strdupOut(json, outJson)
+
     }
-    let node = nodeDict(element)
-    guard let data = try? JSONSerialization.data(withJSONObject: node),
-          let json = String(data: data, encoding: .utf8)
-    else { return 3 }
-    return strdupOut(json, outJson)
 }
 
 private func resolvedElement(_ handle: Int32) -> AXUIElement? {
@@ -400,38 +420,47 @@ private func resolvedElement(_ handle: Int32) -> AXUIElement? {
 /// Performs the AXPress action on the element with [handle].
 @_cdecl("xs_axdrv_press")
 public func xs_axdrv_press(_ handle: Int32) -> Int32 {
-    guard let element = resolvedElement(handle) else { return 5 }
-    let code = AXUIElementPerformAction(element, kAXPressAction as CFString)
-    if code == .success { return 0 }
-    if code == .actionUnsupported || code == .attributeUnsupported { return 3 }
-    return 3
+    autoreleasepool { () -> Int32 in
+        guard let element = resolvedElement(handle) else { return 5 }
+        let code = AXUIElementPerformAction(element, kAXPressAction as CFString)
+        if code == .success { return 0 }
+        if code == .actionUnsupported || code == .attributeUnsupported { return 3 }
+        return 3
+
+    }
 }
 
 /// Makes the element the focused control (keyboard target for typing).
 @_cdecl("xs_axdrv_focus")
 public func xs_axdrv_focus(_ handle: Int32) -> Int32 {
-    guard let element = resolvedElement(handle) else { return 5 }
-    let code = AXUIElementSetAttributeValue(
-        element, kAXFocusedAttribute as CFString, kCFBooleanTrue
-    )
-    return code == .success ? 0 : 3
+    autoreleasepool { () -> Int32 in
+        guard let element = resolvedElement(handle) else { return 5 }
+        let code = AXUIElementSetAttributeValue(
+            element, kAXFocusedAttribute as CFString, kCFBooleanTrue
+        )
+        return code == .success ? 0 : 3
+
+    }
 }
 
 @_cdecl("xs_axdrv_type_text")
 public func xs_axdrv_type_text(_ text: UnsafePointer<CChar>?) -> Int32 {
-    guard let text else { return 1 }
-    let value = String(cString: text)
-    guard !value.isEmpty else { return 0 }
-    let units = Array(value.utf16)
-    let event = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)
-    units.withUnsafeBufferPointer { buffer in
-        event?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: buffer.baseAddress)
+    autoreleasepool { () -> Int32 in
+        guard let text else { return 1 }
+        let value = String(cString: text)
+        guard !value.isEmpty else { return 0 }
+        let units = Array(value.utf16)
+        let event = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)
+        units.withUnsafeBufferPointer { buffer in
+            event?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: buffer.baseAddress)
+        }
+        guard let event else { return 3 }
+        event.post(tap: .cghidEventTap)
+        CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false)?
+            .post(tap: .cghidEventTap)
+        return 0
+
     }
-    guard let event else { return 3 }
-    event.post(tap: .cghidEventTap)
-    CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false)?
-        .post(tap: .cghidEventTap)
-    return 0
 }
 
 /// Logical key names → CG virtual keycodes (HIServices layout-independent
@@ -507,13 +536,16 @@ private func cgModifierFlag(_ name: String) -> Int64 {
 
 @_cdecl("xs_axdrv_key_press")
 public func xs_axdrv_key_press(_ key: UnsafePointer<CChar>?) -> Int32 {
-    guard let key else { return 1 }
-    guard let code = keyCode(for: String(cString: key)) else { return 1 }
-    CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true)?
-        .post(tap: .cghidEventTap)
-    CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)?
-        .post(tap: .cghidEventTap)
-    return 0
+    autoreleasepool { () -> Int32 in
+        guard let key else { return 1 }
+        guard let code = keyCode(for: String(cString: key)) else { return 1 }
+        CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true)?
+            .post(tap: .cghidEventTap)
+        CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)?
+            .post(tap: .cghidEventTap)
+        return 0
+
+    }
 }
 
 /// One scroll bundle in wheel lines; dy > 0 scrolls up, dx > 0 scrolls
@@ -521,23 +553,26 @@ public func xs_axdrv_key_press(_ key: UnsafePointer<CChar>?) -> Int32 {
 /// accrues (per-frame gesture deltas are fractional).
 @_cdecl("xs_axdrv_scroll")
 public func xs_axdrv_scroll(_ dx: Double, _ dy: Double) -> Int32 {
-    scrollRemainderX += dx
-    scrollRemainderY += dy
-    let linesX = Int(scrollRemainderX.rounded(.towardZero))
-    let linesY = Int(scrollRemainderY.rounded(.towardZero))
-    scrollRemainderX -= Double(linesX)
-    scrollRemainderY -= Double(linesY)
-    guard linesX != 0 || linesY != 0 else { return 0 }
-    guard let event = CGEvent(
-        scrollWheelEvent2Source: nil,
-        units: .line,
-        wheelCount: linesX != 0 ? 2 : 1,
-        wheel1: Int32(clamping: linesY),
-        wheel2: Int32(clamping: linesX),
-        wheel3: 0
-    ) else { return 3 }
-    event.post(tap: .cghidEventTap)
-    return 0
+    autoreleasepool { () -> Int32 in
+        scrollRemainderX += dx
+        scrollRemainderY += dy
+        let linesX = Int(scrollRemainderX.rounded(.towardZero))
+        let linesY = Int(scrollRemainderY.rounded(.towardZero))
+        scrollRemainderX -= Double(linesX)
+        scrollRemainderY -= Double(linesY)
+        guard linesX != 0 || linesY != 0 else { return 0 }
+        guard let event = CGEvent(
+            scrollWheelEvent2Source: nil,
+            units: .line,
+            wheelCount: linesX != 0 ? 2 : 1,
+            wheel1: Int32(clamping: linesY),
+            wheel2: Int32(clamping: linesX),
+            wheel3: 0
+        ) else { return 3 }
+        event.post(tap: .cghidEventTap)
+        return 0
+
+    }
 }
 
 // MARK: - Coordinate pointer verbs (ADR 0053). CGEvent synthesis for
@@ -632,30 +667,33 @@ public func xs_axdrv_pointer_move(
     _ y: Double,
     _ modifierFlags: Int64
 ) -> Int32 {
-    guard AXIsProcessTrusted() else { return 10 }
-    let (type, button): (CGEventType, CGMouseButton)
-    if pointerButtonsDown.contains(0) {
-        (type, button) = (.leftMouseDragged, .left)
-    } else if pointerButtonsDown.contains(1) {
-        (type, button) = (.rightMouseDragged, .right)
-    } else if pointerButtonsDown.contains(2) {
-        (type, button) = (.otherMouseDragged, .center)
-    } else {
-        (type, button) = (.mouseMoved, .left)
+    autoreleasepool { () -> Int32 in
+        guard AXIsProcessTrusted() else { return 10 }
+        let (type, button): (CGEventType, CGMouseButton)
+        if pointerButtonsDown.contains(0) {
+            (type, button) = (.leftMouseDragged, .left)
+        } else if pointerButtonsDown.contains(1) {
+            (type, button) = (.rightMouseDragged, .right)
+        } else if pointerButtonsDown.contains(2) {
+            (type, button) = (.otherMouseDragged, .center)
+        } else {
+            (type, button) = (.mouseMoved, .left)
+        }
+        let code = postMouseEvent(
+            type,
+            at: x,
+            y,
+            button: button,
+            clicks: 1,
+            flags: modifierFlags
+        )
+        if code == 0 {
+            lastPointerX = x
+            lastPointerY = y
+        }
+        return code
+
     }
-    let code = postMouseEvent(
-        type,
-        at: x,
-        y,
-        button: button,
-        clicks: 1,
-        flags: modifierFlags
-    )
-    if code == 0 {
-        lastPointerX = x
-        lastPointerY = y
-    }
-    return code
 }
 
 /// Presses or releases [button] (`left`/`right`/`middle`) at (x, y).
@@ -671,58 +709,67 @@ public func xs_axdrv_pointer_button(
     _ clickCount: Int32,
     _ modifierFlags: Int64
 ) -> Int32 {
-    guard let buttonName, let button = cgButton(String(cString: buttonName)) else {
-        return 1
+    autoreleasepool { () -> Int32 in
+        guard let buttonName, let button = cgButton(String(cString: buttonName)) else {
+            return 1
+        }
+        guard AXIsProcessTrusted() else { return 10 }
+        let clicks = Int64(max(1, min(3, clickCount)))
+        let code = postMouseEvent(
+            down ? mouseDownType(button) : mouseUpType(button),
+            at: x,
+            y,
+            button: button,
+            clicks: clicks,
+            flags: modifierFlags
+        )
+        guard code == 0 else { return code }
+        let id = button == .left ? 0 : (button == .right ? 1 : 2)
+        if down {
+            pointerButtonsDown.insert(id)
+        } else {
+            pointerButtonsDown.remove(id)
+        }
+        lastPointerX = x
+        lastPointerY = y
+        return 0
+
     }
-    guard AXIsProcessTrusted() else { return 10 }
-    let clicks = Int64(max(1, min(3, clickCount)))
-    let code = postMouseEvent(
-        down ? mouseDownType(button) : mouseUpType(button),
-        at: x,
-        y,
-        button: button,
-        clicks: clicks,
-        flags: modifierFlags
-    )
-    guard code == 0 else { return code }
-    let id = button == .left ? 0 : (button == .right ? 1 : 2)
-    if down {
-        pointerButtonsDown.insert(id)
-    } else {
-        pointerButtonsDown.remove(id)
-    }
-    lastPointerX = x
-    lastPointerY = y
-    return 0
 }
 
 @_cdecl("xs_axdrv_key_down")
 public func xs_axdrv_key_down(_ key: UnsafePointer<CChar>?) -> Int32 {
-    guard let key else { return 1 }
-    let name = String(cString: key)
-    guard let code = keyCode(for: name) else { return 1 }
-    guard let event = CGEvent(
-        keyboardEventSource: nil,
-        virtualKey: code,
-        keyDown: true
-    ) else { return 3 }
-    // A modifier key event announces its own flag so subsequent events
-    // (and the HID state) see the chord forming.
-    let flag = cgModifierFlag(name)
-    if flag != 0 {
-        event.flags = CGEventFlags(rawValue: UInt64(bitPattern: flag))
+    autoreleasepool { () -> Int32 in
+        guard let key else { return 1 }
+        let name = String(cString: key)
+        guard let code = keyCode(for: name) else { return 1 }
+        guard let event = CGEvent(
+            keyboardEventSource: nil,
+            virtualKey: code,
+            keyDown: true
+        ) else { return 3 }
+        // A modifier key event announces its own flag so subsequent events
+        // (and the HID state) see the chord forming.
+        let flag = cgModifierFlag(name)
+        if flag != 0 {
+            event.flags = CGEventFlags(rawValue: UInt64(bitPattern: flag))
+        }
+        event.post(tap: .cghidEventTap)
+        return 0
+
     }
-    event.post(tap: .cghidEventTap)
-    return 0
 }
 
 @_cdecl("xs_axdrv_key_up")
 public func xs_axdrv_key_up(_ key: UnsafePointer<CChar>?) -> Int32 {
-    guard let key else { return 1 }
-    guard let code = keyCode(for: String(cString: key)) else { return 1 }
-    CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)?
-        .post(tap: .cghidEventTap)
-    return 0
+    autoreleasepool { () -> Int32 in
+        guard let key else { return 1 }
+        guard let code = keyCode(for: String(cString: key)) else { return 1 }
+        CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)?
+            .post(tap: .cghidEventTap)
+        return 0
+
+    }
 }
 
 // MARK: - PID-scoped event delivery (ADR 0064 + 0066). CGEventPostToPid
@@ -739,19 +786,22 @@ public func xs_axdrv_type_text_pid(
     _ pid: Int32,
     _ text: UnsafePointer<CChar>?
 ) -> Int32 {
-    guard let text else { return 1 }
-    let value = String(cString: text)
-    guard !value.isEmpty else { return 0 }
-    let units = Array(value.utf16)
-    let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)
-    units.withUnsafeBufferPointer { buffer in
-        down?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: buffer.baseAddress)
+    autoreleasepool { () -> Int32 in
+        guard let text else { return 1 }
+        let value = String(cString: text)
+        guard !value.isEmpty else { return 0 }
+        let units = Array(value.utf16)
+        let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)
+        units.withUnsafeBufferPointer { buffer in
+            down?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: buffer.baseAddress)
+        }
+        guard let down else { return 3 }
+        down.postToPid(pid_t(pid))
+        CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false)?
+            .postToPid(pid_t(pid))
+        return 0
+
     }
-    guard let down else { return 3 }
-    down.postToPid(pid_t(pid))
-    CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false)?
-        .postToPid(pid_t(pid))
-    return 0
 }
 
 @_cdecl("xs_axdrv_key_press_pid")
@@ -759,13 +809,16 @@ public func xs_axdrv_key_press_pid(
     _ pid: Int32,
     _ key: UnsafePointer<CChar>?
 ) -> Int32 {
-    guard let key else { return 1 }
-    guard let code = keyCode(for: String(cString: key)) else { return 1 }
-    CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true)?
-        .postToPid(pid_t(pid))
-    CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)?
-        .postToPid(pid_t(pid))
-    return 0
+    autoreleasepool { () -> Int32 in
+        guard let key else { return 1 }
+        guard let code = keyCode(for: String(cString: key)) else { return 1 }
+        CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true)?
+            .postToPid(pid_t(pid))
+        CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)?
+            .postToPid(pid_t(pid))
+        return 0
+
+    }
 }
 
 @_cdecl("xs_axdrv_key_down_pid")
@@ -773,22 +826,25 @@ public func xs_axdrv_key_down_pid(
     _ pid: Int32,
     _ key: UnsafePointer<CChar>?
 ) -> Int32 {
-    guard let key else { return 1 }
-    let name = String(cString: key)
-    guard let code = keyCode(for: name) else { return 1 }
-    guard let event = CGEvent(
-        keyboardEventSource: nil,
-        virtualKey: code,
-        keyDown: true
-    ) else { return 3 }
-    // Same as the HID path: a modifier event announces its own flag so
-    // subsequent pid-posted events see the chord forming.
-    let flag = cgModifierFlag(name)
-    if flag != 0 {
-        event.flags = CGEventFlags(rawValue: UInt64(bitPattern: flag))
+    autoreleasepool { () -> Int32 in
+        guard let key else { return 1 }
+        let name = String(cString: key)
+        guard let code = keyCode(for: name) else { return 1 }
+        guard let event = CGEvent(
+            keyboardEventSource: nil,
+            virtualKey: code,
+            keyDown: true
+        ) else { return 3 }
+        // Same as the HID path: a modifier event announces its own flag so
+        // subsequent pid-posted events see the chord forming.
+        let flag = cgModifierFlag(name)
+        if flag != 0 {
+            event.flags = CGEventFlags(rawValue: UInt64(bitPattern: flag))
+        }
+        event.postToPid(pid_t(pid))
+        return 0
+
     }
-    event.postToPid(pid_t(pid))
-    return 0
 }
 
 @_cdecl("xs_axdrv_key_up_pid")
@@ -796,11 +852,14 @@ public func xs_axdrv_key_up_pid(
     _ pid: Int32,
     _ key: UnsafePointer<CChar>?
 ) -> Int32 {
-    guard let key else { return 1 }
-    guard let code = keyCode(for: String(cString: key)) else { return 1 }
-    CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)?
-        .postToPid(pid_t(pid))
-    return 0
+    autoreleasepool { () -> Int32 in
+        guard let key else { return 1 }
+        guard let code = keyCode(for: String(cString: key)) else { return 1 }
+        CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)?
+            .postToPid(pid_t(pid))
+        return 0
+
+    }
 }
 
 @_cdecl("xs_axdrv_pointer_move_pid")
@@ -810,30 +869,33 @@ public func xs_axdrv_pointer_move_pid(
     _ y: Double,
     _ modifierFlags: Int64
 ) -> Int32 {
-    let (type, button): (CGEventType, CGMouseButton)
-    if pointerButtonsDown.contains(0) {
-        (type, button) = (.leftMouseDragged, .left)
-    } else if pointerButtonsDown.contains(1) {
-        (type, button) = (.rightMouseDragged, .right)
-    } else if pointerButtonsDown.contains(2) {
-        (type, button) = (.otherMouseDragged, .center)
-    } else {
-        (type, button) = (.mouseMoved, .left)
+    autoreleasepool { () -> Int32 in
+        let (type, button): (CGEventType, CGMouseButton)
+        if pointerButtonsDown.contains(0) {
+            (type, button) = (.leftMouseDragged, .left)
+        } else if pointerButtonsDown.contains(1) {
+            (type, button) = (.rightMouseDragged, .right)
+        } else if pointerButtonsDown.contains(2) {
+            (type, button) = (.otherMouseDragged, .center)
+        } else {
+            (type, button) = (.mouseMoved, .left)
+        }
+        let code = postMouseEventToPid(
+            pid,
+            type,
+            at: x,
+            y,
+            button: button,
+            clicks: 1,
+            flags: modifierFlags
+        )
+        if code == 0 {
+            lastPointerX = x
+            lastPointerY = y
+        }
+        return code
+
     }
-    let code = postMouseEventToPid(
-        pid,
-        type,
-        at: x,
-        y,
-        button: button,
-        clicks: 1,
-        flags: modifierFlags
-    )
-    if code == 0 {
-        lastPointerX = x
-        lastPointerY = y
-    }
-    return code
 }
 
 @_cdecl("xs_axdrv_pointer_button_pid")
@@ -846,29 +908,32 @@ public func xs_axdrv_pointer_button_pid(
     _ clickCount: Int32,
     _ modifierFlags: Int64
 ) -> Int32 {
-    guard let buttonName, let button = cgButton(String(cString: buttonName)) else {
-        return 1
+    autoreleasepool { () -> Int32 in
+        guard let buttonName, let button = cgButton(String(cString: buttonName)) else {
+            return 1
+        }
+        let clicks = Int64(max(1, min(3, clickCount)))
+        let code = postMouseEventToPid(
+            pid,
+            down ? mouseDownType(button) : mouseUpType(button),
+            at: x,
+            y,
+            button: button,
+            clicks: clicks,
+            flags: modifierFlags
+        )
+        guard code == 0 else { return code }
+        let id = button == .left ? 0 : (button == .right ? 1 : 2)
+        if down {
+            pointerButtonsDown.insert(id)
+        } else {
+            pointerButtonsDown.remove(id)
+        }
+        lastPointerX = x
+        lastPointerY = y
+        return 0
+
     }
-    let clicks = Int64(max(1, min(3, clickCount)))
-    let code = postMouseEventToPid(
-        pid,
-        down ? mouseDownType(button) : mouseUpType(button),
-        at: x,
-        y,
-        button: button,
-        clicks: clicks,
-        flags: modifierFlags
-    )
-    guard code == 0 else { return code }
-    let id = button == .left ? 0 : (button == .right ? 1 : 2)
-    if down {
-        pointerButtonsDown.insert(id)
-    } else {
-        pointerButtonsDown.remove(id)
-    }
-    lastPointerX = x
-    lastPointerY = y
-    return 0
 }
 
 @_cdecl("xs_axdrv_scroll_pid")
@@ -877,24 +942,27 @@ public func xs_axdrv_scroll_pid(
     _ dx: Double,
     _ dy: Double
 ) -> Int32 {
-    guard AXIsProcessTrusted() else { return 10 }
-    scrollRemainderX += dx
-    scrollRemainderY += dy
-    let linesX = Int(scrollRemainderX.rounded(.towardZero))
-    let linesY = Int(scrollRemainderY.rounded(.towardZero))
-    scrollRemainderX -= Double(linesX)
-    scrollRemainderY -= Double(linesY)
-    guard linesX != 0 || linesY != 0 else { return 0 }
-    guard let event = CGEvent(
-        scrollWheelEvent2Source: nil,
-        units: .line,
-        wheelCount: linesX != 0 ? 2 : 1,
-        wheel1: Int32(clamping: linesY),
-        wheel2: Int32(clamping: linesX),
-        wheel3: 0
-    ) else { return 3 }
-    event.postToPid(pid_t(pid))
-    return 0
+    autoreleasepool { () -> Int32 in
+        guard AXIsProcessTrusted() else { return 10 }
+        scrollRemainderX += dx
+        scrollRemainderY += dy
+        let linesX = Int(scrollRemainderX.rounded(.towardZero))
+        let linesY = Int(scrollRemainderY.rounded(.towardZero))
+        scrollRemainderX -= Double(linesX)
+        scrollRemainderY -= Double(linesY)
+        guard linesX != 0 || linesY != 0 else { return 0 }
+        guard let event = CGEvent(
+            scrollWheelEvent2Source: nil,
+            units: .line,
+            wheelCount: linesX != 0 ? 2 : 1,
+            wheel1: Int32(clamping: linesY),
+            wheel2: Int32(clamping: linesX),
+            wheel3: 0
+        ) else { return 3 }
+        event.postToPid(pid_t(pid))
+        return 0
+
+    }
 }
 
 /// Drops every cached element handle and scroll fraction. Called on
@@ -903,33 +971,36 @@ public func xs_axdrv_scroll_pid(
 /// gesture cannot leave the host with a stuck button.
 @_cdecl("xs_axdrv_release_all")
 public func xs_axdrv_release_all() {
-    for id in pointerButtonsDown {
-        let button: CGMouseButton
-        let type: CGEventType
-        switch id {
-        case 0:
-            button = .left
-            type = .leftMouseUp
-        case 1:
-            button = .right
-            type = .rightMouseUp
-        default:
-            button = .center
-            type = .otherMouseUp
+    autoreleasepool { () -> Void in
+        for id in pointerButtonsDown {
+            let button: CGMouseButton
+            let type: CGEventType
+            switch id {
+            case 0:
+                button = .left
+                type = .leftMouseUp
+            case 1:
+                button = .right
+                type = .rightMouseUp
+            default:
+                button = .center
+                type = .otherMouseUp
+            }
+            _ = postMouseEvent(
+                type,
+                at: lastPointerX,
+                lastPointerY,
+                button: button,
+                clicks: 1,
+                flags: 0
+            )
         }
-        _ = postMouseEvent(
-            type,
-            at: lastPointerX,
-            lastPointerY,
-            button: button,
-            clicks: 1,
-            flags: 0
-        )
+        pointerButtonsDown.removeAll()
+        registry.reset()
+        scrollRemainderX = 0
+        scrollRemainderY = 0
+
     }
-    pointerButtonsDown.removeAll()
-    registry.reset()
-    scrollRemainderX = 0
-    scrollRemainderY = 0
 }
 
 /// One image encode with an optional long-side downscale (`maxPx` > 0
@@ -1007,11 +1078,14 @@ public func xs_axdrv_screenshot_png(
     _ outData: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
     _ outLen: UnsafeMutablePointer<Int>?
 ) -> Int32 {
-    guard let outData, let outLen else { return 1 }
-    guard CGPreflightScreenCaptureAccess() else { return 10 }
-    let target = displayId == 0 ? CGMainDisplayID() : CGDirectDisplayID(displayId)
-    guard let image = CGDisplayCreateImage(target) else { return 2 }
-    return encodeImage(image, maxPx, outData, outLen)
+    autoreleasepool { () -> Int32 in
+        guard let outData, let outLen else { return 1 }
+        guard CGPreflightScreenCaptureAccess() else { return 10 }
+        let target = displayId == 0 ? CGMainDisplayID() : CGDirectDisplayID(displayId)
+        guard let image = CGDisplayCreateImage(target) else { return 2 }
+        return encodeImage(image, maxPx, outData, outLen)
+
+    }
 }
 
 /// Captures one PNG frame of a single [windowId] — the window-scoped
@@ -1025,29 +1099,38 @@ public func xs_axdrv_screenshot_window_png(
     _ outData: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
     _ outLen: UnsafeMutablePointer<Int>?
 ) -> Int32 {
-    guard let outData, let outLen else { return 1 }
-    guard CGPreflightScreenCaptureAccess() else { return 10 }
-    guard let image = CGWindowListCreateImage(
-        .null,
-        .optionIncludingWindow,
-        CGWindowID(windowId),
-        [.bestResolution]
-    ) else { return 2 }
-    return encodeImage(image, maxPx, outData, outLen)
+    autoreleasepool { () -> Int32 in
+        guard let outData, let outLen else { return 1 }
+        guard CGPreflightScreenCaptureAccess() else { return 10 }
+        guard let image = CGWindowListCreateImage(
+            .null,
+            .optionIncludingWindow,
+            CGWindowID(windowId),
+            [.bestResolution]
+        ) else { return 2 }
+        return encodeImage(image, maxPx, outData, outLen)
+
+    }
 }
 
 /// Whether the Screen Recording TCC grant is held right now (never
 /// prompts) — the non-prompting preflight the consent facade reads.
 @_cdecl("xs_axdrv_screen_capture_trusted")
 public func xs_axdrv_screen_capture_trusted() -> Bool {
-    CGPreflightScreenCaptureAccess()
+    autoreleasepool { () -> Bool in
+        CGPreflightScreenCaptureAccess()
+
+    }
 }
 
 /// Prompts with the system Screen Recording consent dialog when the
 /// grant is absent. Explicit user action only: no capture calls this.
 @_cdecl("xs_axdrv_request_screen_capture")
 public func xs_axdrv_request_screen_capture() -> Bool {
-    CGRequestScreenCaptureAccess()
+    autoreleasepool { () -> Bool in
+        CGRequestScreenCaptureAccess()
+
+    }
 }
 
 /// Captures one JPEG frame of [displayId] (0 = main display) into a
@@ -1063,13 +1146,16 @@ public func xs_axdrv_screenshot_jpeg(
     _ outData: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
     _ outLen: UnsafeMutablePointer<Int>?
 ) -> Int32 {
-    guard let outData, let outLen else { return 1 }
-    guard CGPreflightScreenCaptureAccess() else { return 10 }
-    let target = displayId == 0 ? CGMainDisplayID() : CGDirectDisplayID(displayId)
-    guard let image = CGDisplayCreateImage(target) else { return 2 }
-    return encodeImage(
-        image, maxPx, jpegQuality: quality > 0 ? quality : 80, outData, outLen
-    )
+    autoreleasepool { () -> Int32 in
+        guard let outData, let outLen else { return 1 }
+        guard CGPreflightScreenCaptureAccess() else { return 10 }
+        let target = displayId == 0 ? CGMainDisplayID() : CGDirectDisplayID(displayId)
+        guard let image = CGDisplayCreateImage(target) else { return 2 }
+        return encodeImage(
+            image, maxPx, jpegQuality: quality > 0 ? quality : 80, outData, outLen
+        )
+
+    }
 }
 
 /// Captures one JPEG frame of a single [windowId] — the lossy sibling
@@ -1085,17 +1171,20 @@ public func xs_axdrv_screenshot_window_jpeg(
     _ outData: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
     _ outLen: UnsafeMutablePointer<Int>?
 ) -> Int32 {
-    guard let outData, let outLen else { return 1 }
-    guard CGPreflightScreenCaptureAccess() else { return 10 }
-    guard let image = CGWindowListCreateImage(
-        .null,
-        .optionIncludingWindow,
-        CGWindowID(windowId),
-        [.bestResolution]
-    ) else { return 2 }
-    return encodeImage(
-        image, maxPx, jpegQuality: quality > 0 ? quality : 80, outData, outLen
-    )
+    autoreleasepool { () -> Int32 in
+        guard let outData, let outLen else { return 1 }
+        guard CGPreflightScreenCaptureAccess() else { return 10 }
+        guard let image = CGWindowListCreateImage(
+            .null,
+            .optionIncludingWindow,
+            CGWindowID(windowId),
+            [.bestResolution]
+        ) else { return 2 }
+        return encodeImage(
+            image, maxPx, jpegQuality: quality > 0 ? quality : 80, outData, outLen
+        )
+
+    }
 }
 
 /// Serializes the on-screen, normal-layer windows owned by [pid]
@@ -1108,7 +1197,10 @@ public func xs_axdrv_windows_json(
     _ pid: Int32,
     _ outJson: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
 ) -> Int32 {
-    return windowListJson(pid, onScreenOnly: true, outJson)
+    autoreleasepool { () -> Int32 in
+        return windowListJson(pid, onScreenOnly: true, outJson)
+
+    }
 }
 
 /// Additive ABI: includes normal windows on other Spaces and hidden helpers.
@@ -1117,7 +1209,10 @@ public func xs_axdrv_windows_all_json(
     _ pid: Int32,
     _ outJson: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
 ) -> Int32 {
-    return windowListJson(pid, onScreenOnly: false, outJson)
+    autoreleasepool { () -> Int32 in
+        return windowListJson(pid, onScreenOnly: false, outJson)
+
+    }
 }
 
 private func windowListJson(
@@ -1132,6 +1227,24 @@ private func windowListJson(
     guard let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID)
         as? [[String: Any]]
     else { return 3 }
+    // `kCGWindowIsOnscreen` rides only on windows that ARE on screen; a
+    // full listing carries no flag for the rest, so its absence read as
+    // "unknown" and a window on another Space passed for a visible one.
+    // Membership in a second, on-screen-only query states it for every
+    // window either way.
+    var onScreenIds = Set<Int>()
+    var onScreenById = false
+    if !onScreenOnly,
+       let visible = CGWindowListCopyWindowInfo(
+           [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
+       ) as? [[String: Any]] {
+        for info in visible {
+            if let id = info[kCGWindowNumber as String] as? Int {
+                onScreenIds.insert(id)
+            }
+        }
+        onScreenById = true
+    }
     var windows: [[String: Any]] = []
     for info in list {
         let owner = info[kCGWindowOwnerPID as String] as? Int32 ?? 0
@@ -1145,7 +1258,9 @@ private func windowListJson(
             "pid": Int(owner),
             "name": info[kCGWindowName as String] as? String ?? "",
         ]
-        if let onScreen = info[kCGWindowIsOnscreen as String] as? Bool {
+        if onScreenById {
+            dict["onScreen"] = onScreenIds.contains(windowId)
+        } else if let onScreen = info[kCGWindowIsOnscreen as String] as? Bool {
             dict["onScreen"] = onScreen
         }
         if let bounds = info[kCGWindowBounds as String] as? [String: NSNumber],
@@ -1167,7 +1282,10 @@ private func windowListJson(
 
 @_cdecl("xs_axdrv_free")
 public func xs_axdrv_free(_ pointer: UnsafeMutableRawPointer?) {
-    free(pointer)
+    autoreleasepool { () -> Void in
+        free(pointer)
+
+    }
 }
 
 // MARK: - App management (the macOS rung: manage APPLICATIONS, not only
@@ -1203,12 +1321,15 @@ private func runningRegularApps() -> [NSRunningApplication] {
 public func xs_axdrv_apps_json(
     _ outJson: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
 ) -> Int32 {
-    guard let outJson else { return 1 }
-    let apps = runningRegularApps().map(appDict)
-    guard let data = try? JSONSerialization.data(withJSONObject: apps),
-          let json = String(data: data, encoding: .utf8)
-    else { return 3 }
-    return strdupOut(json, outJson)
+    autoreleasepool { () -> Int32 in
+        guard let outJson else { return 1 }
+        let apps = runningRegularApps().map(appDict)
+        guard let data = try? JSONSerialization.data(withJSONObject: apps),
+              let json = String(data: data, encoding: .utf8)
+        else { return 3 }
+        return strdupOut(json, outJson)
+
+    }
 }
 
 /// Serializes the frontmost application to JSON (same shape as one
@@ -1217,28 +1338,34 @@ public func xs_axdrv_apps_json(
 public func xs_axdrv_frontmost_json(
     _ outJson: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
 ) -> Int32 {
-    guard let outJson else { return 1 }
-    ensureAppRegistered()
-    guard let app = NSWorkspace.shared.frontmostApplication else { return 2 }
-    guard let data = try? JSONSerialization.data(withJSONObject: appDict(app)),
-          let json = String(data: data, encoding: .utf8)
-    else { return 3 }
-    return strdupOut(json, outJson)
+    autoreleasepool { () -> Int32 in
+        guard let outJson else { return 1 }
+        ensureAppRegistered()
+        guard let app = NSWorkspace.shared.frontmostApplication else { return 2 }
+        guard let data = try? JSONSerialization.data(withJSONObject: appDict(app)),
+              let json = String(data: data, encoding: .utf8)
+        else { return 3 }
+        return strdupOut(json, outJson)
+
+    }
 }
 
 /// Brings the application with [pid] to the front. 0 ok · 7 unknown pid ·
 /// 8 activation refused.
 @_cdecl("xs_axdrv_activate_app")
 public func xs_axdrv_activate_app(_ pid: Int32) -> Int32 {
-    ensureAppRegistered()
-    guard let app = NSRunningApplication(processIdentifier: pid) else { return 7 }
-    // `activate` without options is the post-macOS-14 API; the options
-    // variant stays for older hosts. Either failing falls back to
-    // unhiding, which is the common reason an activation "did nothing".
-    if app.activate() { return 0 }
-    if app.activate(options: []) { return 0 }
-    if app.unhide() { return 0 }
-    return 8
+    autoreleasepool { () -> Int32 in
+        ensureAppRegistered()
+        guard let app = NSRunningApplication(processIdentifier: pid) else { return 7 }
+        // `activate` without options is the post-macOS-14 API; the options
+        // variant stays for older hosts. Either failing falls back to
+        // unhiding, which is the common reason an activation "did nothing".
+        if app.activate() { return 0 }
+        if app.activate(options: []) { return 0 }
+        if app.unhide() { return 0 }
+        return 8
+
+    }
 }
 
 /// Launches (or activates) the app with [bundleId]; returns the new (or
@@ -1246,49 +1373,55 @@ public func xs_axdrv_activate_app(_ pid: Int32) -> Int32 {
 /// bundle id, -8 launch failed.
 @_cdecl("xs_axdrv_launch_app")
 public func xs_axdrv_launch_app(_ bundleId: UnsafePointer<CChar>?) -> Int32 {
-    guard let bundleId else { return -1 }
-    ensureAppRegistered()
-    let id = String(cString: bundleId)
-    // Already running? Activation IS the launch (the borrowed-lease rule).
-    if let running = NSWorkspace.shared.runningApplications
-        .first(where: { $0.bundleIdentifier == id }) {
-        _ = running.activate()
-        return Int32(running.processIdentifier)
-    }
-    guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else {
-        return -7
-    }
-    let configuration = NSWorkspace.OpenConfiguration()
-    let launched = DispatchSemaphore(value: 0)
-    var launchError: Error?
-    NSWorkspace.shared.openApplication(
-        at: url, configuration: configuration
-    ) { app, error in
-        launchError = error
-        launched.signal()
-    }
-    launched.wait()
-    if launchError != nil { return -8 }
-    // The completion hands the app back on newer macOS; scan as the
-    // portable fallback (the app may also have been adopted mid-launch).
-    let deadline = Date().addingTimeInterval(5)
-    while Date() < deadline {
-        if let app = NSWorkspace.shared.runningApplications
+    autoreleasepool { () -> Int32 in
+        guard let bundleId else { return -1 }
+        ensureAppRegistered()
+        let id = String(cString: bundleId)
+        // Already running? Activation IS the launch (the borrowed-lease rule).
+        if let running = NSWorkspace.shared.runningApplications
             .first(where: { $0.bundleIdentifier == id }) {
-            return Int32(app.processIdentifier)
+            _ = running.activate()
+            return Int32(running.processIdentifier)
         }
-        usleep(100_000)
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else {
+            return -7
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        let launched = DispatchSemaphore(value: 0)
+        var launchError: Error?
+        NSWorkspace.shared.openApplication(
+            at: url, configuration: configuration
+        ) { app, error in
+            launchError = error
+            launched.signal()
+        }
+        launched.wait()
+        if launchError != nil { return -8 }
+        // The completion hands the app back on newer macOS; scan as the
+        // portable fallback (the app may also have been adopted mid-launch).
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline {
+            if let app = NSWorkspace.shared.runningApplications
+                .first(where: { $0.bundleIdentifier == id }) {
+                return Int32(app.processIdentifier)
+            }
+            usleep(100_000)
+        }
+        return -8
+
     }
-    return -8
 }
 
 /// Asks the application with [pid] to terminate (graceful, like choosing
 /// Quit). 0 ok · 7 unknown pid · 8 refused.
 @_cdecl("xs_axdrv_terminate_app")
 public func xs_axdrv_terminate_app(_ pid: Int32) -> Int32 {
-    ensureAppRegistered()
-    guard let app = NSRunningApplication(processIdentifier: pid) else { return 7 }
-    return app.terminate() ? 0 : 8
+    autoreleasepool { () -> Int32 in
+        ensureAppRegistered()
+        guard let app = NSRunningApplication(processIdentifier: pid) else { return 7 }
+        return app.terminate() ? 0 : 8
+
+    }
 }
 
 /// Serializes ANY application's accessibility tree (by pid) to JSON —
@@ -1302,29 +1435,36 @@ public func xs_axdrv_snapshot_app_json(
     _ preferWebContent: Int32,
     _ outJson: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
 ) -> Int32 {
-    guard let outJson, maxDepth > 0, maxNodes > 0, pid > 0 else { return 1 }
-    guard AXIsProcessTrusted() else { return 10 }
-    registry.reset()
-    let app = AXUIElementCreateApplication(pid)
-    // A pid that is gone (or not an AX-capable app) surfaces as
-    // attributeUnsupported / noValue; map the obvious ones to 7.
-    var raw: CFTypeRef?
-    let roleCode = AXUIElementCopyAttributeValue(
-        app, kAXRoleAttribute as CFString, &raw
-    )
-    if roleCode == .attributeUnsupported || roleCode == .noValue {
-        return 7
+    autoreleasepool { () -> Int32 in
+        guard let outJson, maxDepth > 0, maxNodes > 0, pid > 0 else { return 1 }
+        guard AXIsProcessTrusted() else { return 10 }
+        registry.reset()
+        let app = AXUIElementCreateApplication(pid)
+        // A pid that is gone (or not an AX-capable app) surfaces as
+        // attributeUnsupported / noValue; map the obvious ones to 7. A pid
+        // whose process no longer exists has no accessibility server to
+        // answer at all: every query comes back cannotComplete, which used to
+        // walk as a one-node "generic" tree instead of refusing.
+        var raw: CFTypeRef?
+        let roleCode = AXUIElementCopyAttributeValue(
+            app, kAXRoleAttribute as CFString, &raw
+        )
+        if roleCode == .attributeUnsupported || roleCode == .noValue
+            || roleCode == .cannotComplete || roleCode == .invalidUIElement {
+            return 7
+        }
+        let preferWeb = preferWebContent != 0 || isBrowserPid(pid_t(pid))
+        var tree = snapshotTree(app, maxDepth: Int(maxDepth), maxNodes: Int(maxNodes), preferWebContent: preferWeb)
+        if var attrs = tree["attributes"] as? [String: Any] {
+            attrs["pid"] = String(pid)
+            tree["attributes"] = attrs
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: tree),
+              let json = String(data: data, encoding: .utf8)
+        else { return 3 }
+        return strdupOut(json, outJson)
+
     }
-    let preferWeb = preferWebContent != 0 || isBrowserPid(pid_t(pid))
-    var tree = snapshotTree(app, maxDepth: Int(maxDepth), maxNodes: Int(maxNodes), preferWebContent: preferWeb)
-    if var attrs = tree["attributes"] as? [String: Any] {
-        attrs["pid"] = String(pid)
-        tree["attributes"] = attrs
-    }
-    guard let data = try? JSONSerialization.data(withJSONObject: tree),
-          let json = String(data: data, encoding: .utf8)
-    else { return 3 }
-    return strdupOut(json, outJson)
 }
 
 /// Sets the element's value attribute (kAXValueAttribute) — the semantic
@@ -1335,12 +1475,15 @@ public func xs_axdrv_set_value(
     _ handle: Int32,
     _ value: UnsafePointer<CChar>?
 ) -> Int32 {
-    guard let element = resolvedElement(handle) else { return 5 }
-    guard let value else { return 1 }
-    let code = AXUIElementSetAttributeValue(
-        element, kAXValueAttribute as CFString, String(cString: value) as CFTypeRef
-    )
-    return code == .success ? 0 : 3
+    autoreleasepool { () -> Int32 in
+        guard let element = resolvedElement(handle) else { return 5 }
+        guard let value else { return 1 }
+        let code = AXUIElementSetAttributeValue(
+            element, kAXValueAttribute as CFString, String(cString: value) as CFTypeRef
+        )
+        return code == .success ? 0 : 3
+
+    }
 }
 
 /// Performs the advertised action [actionName] (e.g. "AXConfirm",
@@ -1352,12 +1495,15 @@ public func xs_axdrv_element_action(
     _ handle: Int32,
     _ actionName: UnsafePointer<CChar>?
 ) -> Int32 {
-    guard let element = resolvedElement(handle) else { return 5 }
-    guard let actionName else { return 1 }
-    let name = String(cString: actionName)
-    guard !name.isEmpty else { return 1 }
-    let code = AXUIElementPerformAction(element, name as CFString)
-    return code == .success ? 0 : 3
+    autoreleasepool { () -> Int32 in
+        guard let element = resolvedElement(handle) else { return 5 }
+        guard let actionName else { return 1 }
+        let name = String(cString: actionName)
+        guard !name.isEmpty else { return 1 }
+        let code = AXUIElementPerformAction(element, name as CFString)
+        return code == .success ? 0 : 3
+
+    }
 }
 
 /// Explicit, target-scoped assistive-client request. This does not activate
@@ -1368,34 +1514,37 @@ public func xs_axdrv_request_accessibility_json(
     _ pid: Int32,
     _ outJson: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
 ) -> Int32 {
-    guard pid > 0, let outJson else { return 1 }
-    guard AXIsProcessTrusted() else { return 10 }
-    ensureAppRegistered()
-    let app = AXUIElementCreateApplication(pid)
-    var requests: [[String: Any]] = []
-    for attribute in ["AXManualAccessibility", "AXEnhancedUserInterface"] {
-        var before: CFTypeRef?
-        let read = AXUIElementCopyAttributeValue(app, attribute as CFString, &before)
-        let set = AXUIElementSetAttributeValue(app, attribute as CFString, kCFBooleanTrue)
-        var after: CFTypeRef?
-        let reread = AXUIElementCopyAttributeValue(app, attribute as CFString, &after)
-        requests.append([
-            "attribute": attribute,
-            "readCode": read.rawValue,
-            "setCode": set.rawValue,
-            "rereadCode": reread.rawValue,
-            "before": (before as? NSNumber)?.boolValue as Any? ?? NSNull(),
-            "after": (after as? NSNumber)?.boolValue as Any? ?? NSNull()
-        ])
+    autoreleasepool { () -> Int32 in
+        guard pid > 0, let outJson else { return 1 }
+        guard AXIsProcessTrusted() else { return 10 }
+        ensureAppRegistered()
+        let app = AXUIElementCreateApplication(pid)
+        var requests: [[String: Any]] = []
+        for attribute in ["AXManualAccessibility", "AXEnhancedUserInterface"] {
+            var before: CFTypeRef?
+            let read = AXUIElementCopyAttributeValue(app, attribute as CFString, &before)
+            let set = AXUIElementSetAttributeValue(app, attribute as CFString, kCFBooleanTrue)
+            var after: CFTypeRef?
+            let reread = AXUIElementCopyAttributeValue(app, attribute as CFString, &after)
+            requests.append([
+                "attribute": attribute,
+                "readCode": read.rawValue,
+                "setCode": set.rawValue,
+                "rereadCode": reread.rawValue,
+                "before": (before as? NSNumber)?.boolValue as Any? ?? NSNull(),
+                "after": (after as? NSNumber)?.boolValue as Any? ?? NSNull()
+            ])
+        }
+        var windowsRaw: CFTypeRef?
+        let windowsCode = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &windowsRaw)
+        let receipt: [String: Any] = ["pid": pid, "requests": requests,
+            "windowsCode": windowsCode.rawValue,
+            "windowsCount": (windowsRaw as? [AXUIElement])?.count as Any? ?? NSNull()]
+        guard let data = try? JSONSerialization.data(withJSONObject: receipt),
+              let json = String(data: data, encoding: .utf8) else { return 3 }
+        return strdupOut(json, outJson)
+
     }
-    var windowsRaw: CFTypeRef?
-    let windowsCode = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &windowsRaw)
-    let receipt: [String: Any] = ["pid": pid, "requests": requests,
-        "windowsCode": windowsCode.rawValue,
-        "windowsCount": (windowsRaw as? [AXUIElement])?.count as Any? ?? NSNull()]
-    guard let data = try? JSONSerialization.data(withJSONObject: receipt),
-          let json = String(data: data, encoding: .utf8) else { return 3 }
-    return strdupOut(json, outJson)
 }
 
 /// Opens one URL in the default handler WITHOUT activating it — the
@@ -1409,20 +1558,23 @@ public func xs_axdrv_request_accessibility_json(
 /// portable shell path).
 @_cdecl("xs_axdrv_open_url_background")
 public func xs_axdrv_open_url_background(_ urlC: UnsafePointer<CChar>?) -> Int32 {
-    guard let urlC else { return 1 }
-    guard let url = URL(string: String(cString: urlC)),
-          url.scheme == "http" || url.scheme == "https"
-    else { return 2 }
-    let configuration = NSWorkspace.OpenConfiguration()
-    configuration.activates = false
-    // The OpenConfiguration overload is the async one; block the calling
-    // thread (a short CLI call) until the launch settles.
-    let semaphore = DispatchSemaphore(value: 0)
-    var launched = false
-    NSWorkspace.shared.open(url, configuration: configuration) { _, error in
-        launched = error == nil
-        semaphore.signal()
+    autoreleasepool { () -> Int32 in
+        guard let urlC else { return 1 }
+        guard let url = URL(string: String(cString: urlC)),
+              url.scheme == "http" || url.scheme == "https"
+        else { return 2 }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = false
+        // The OpenConfiguration overload is the async one; block the calling
+        // thread (a short CLI call) until the launch settles.
+        let semaphore = DispatchSemaphore(value: 0)
+        var launched = false
+        NSWorkspace.shared.open(url, configuration: configuration) { _, error in
+            launched = error == nil
+            semaphore.signal()
+        }
+        semaphore.wait()
+        return launched ? 0 : 3
+
     }
-    semaphore.wait()
-    return launched ? 0 : 3
 }

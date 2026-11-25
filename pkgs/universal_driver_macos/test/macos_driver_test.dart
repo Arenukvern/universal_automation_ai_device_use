@@ -575,6 +575,11 @@ void main() {
         'webTrimmed': false,
         'webRootRole': 'AXWebArea',
         'webRootName': 'pub.dev',
+        // The walked tree's own account: no AXWindow under a web root,
+        // no advertised actions on these three nodes.
+        'axWindows': 0,
+        'controls': 0,
+        'nodes': 3,
       },
     );
   });

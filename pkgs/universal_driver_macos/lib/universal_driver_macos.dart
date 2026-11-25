@@ -43,3 +43,4 @@ export 'src/driver_bridge.dart';
 export 'src/macos_app.dart';
 export 'src/macos_behavior.dart';
 export 'src/macos_driver.dart';
+export 'src/observation_diagnosis.dart';

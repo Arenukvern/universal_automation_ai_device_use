@@ -8,7 +8,8 @@ import 'package:universal_automation_toolkit/universal_automation_toolkit.dart';
 import 'package:universal_browser_cdp/universal_browser_cdp_testing.dart';
 import 'package:universal_driver_macos/universal_driver_macos.dart';
 
-import '../../universal_driver_macos/test/macos_driver_test.dart' show FakeBridge;
+import '../../universal_driver_macos/test/macos_driver_test.dart'
+    show AllWindowsFakeBridge, FakeBridge;
 
 Future<Map<String, Object?>?> call(
   ToolkitMcpServer server,
@@ -463,6 +464,129 @@ Future<void> main() async {
     },
   );
 
+  group('macOS tier: windows the agent cannot see on this Space', () {
+    // One window on screen, one staged away, one of unknown visibility.
+    const stagedWindows =
+        '[{"windowId":77,"pid":42,"name":"Main","onScreen":true,'
+        '"bounds":{"left":10,"top":20,"width":800,"height":600}},'
+        '{"windowId":17900,"pid":42,"name":"AutoClaw","onScreen":false},'
+        '{"windowId":79,"pid":42,"name":"helper"}]';
+    // What an application exposes when its only window is staged away:
+    // the menu bar and nothing else.
+    const menuOnlyWalk =
+        '{"role":"application","name":"AutoClaw","attributes":{"axid":"0",'
+        '"pid":"42","uaPreferWebContent":"true","uaWebRootFound":"false",'
+        '"uaWebTrimmed":"false"},"children":[{"role":"menu","attributes":'
+        '{"axid":"1"},"children":[{"role":"menuitem","name":"Edit",'
+        '"attributes":{"axid":"2","axActions":"AXPress"}}]}]}';
+
+    ToolkitMcpServer serverWith(FakeBridge bridge) => ToolkitMcpServer(
+      defaultTransport: AutomationTransport.osAccessibility,
+      factories: {
+        AutomationTransport.osAccessibility:
+            (binding, endpoint, timeout) async => _MacosSession(
+              binding,
+              MacosDriver(bridge: bridge, targetPid: 42),
+            ),
+      },
+    );
+
+    test('listWindows counts what it left out and offers the full list', () async {
+      final bridge = AllWindowsFakeBridge()
+        ..windowsResult = (code: 0, json: stagedWindows);
+      final server = serverWith(bridge);
+
+      final onScreen = payloadOf(
+        await call(server, 30, 'tools/call', {
+          'name': 'automation_screenshot',
+          'arguments': {'path': 'unused', 'listWindows': true, 'pid': 42},
+        }),
+      );
+      final listed = onScreen['windows'] as List<Object?>;
+      expect(listed.map((w) => (w! as Map<String, Object?>)['windowId']), [
+        77,
+        79,
+      ]);
+      expect(onScreen['onScreenOnly'], isTrue);
+      expect(onScreen['offScreenWindows'], 1);
+      expect(onScreen['note'], contains('onScreenOnly: false'));
+      expect(onScreen['note'], isNot(contains('no window')));
+
+      final every = payloadOf(
+        await call(server, 31, 'tools/call', {
+          'name': 'automation_screenshot',
+          'arguments': {
+            'path': 'unused',
+            'listWindows': true,
+            'pid': 42,
+            'onScreenOnly': false,
+          },
+        }),
+      );
+      final all = every['windows'] as List<Object?>;
+      expect(all.map((w) => (w! as Map<String, Object?>)['windowId']), [
+        77,
+        17900,
+        79,
+      ]);
+      // Visibility rides per window; an unknown one stays unknown.
+      expect((all[0]! as Map<String, Object?>)['onScreen'], isTrue);
+      expect((all[1]! as Map<String, Object?>)['onScreen'], isFalse);
+      expect((all[2]! as Map<String, Object?>).containsKey('onScreen'), isFalse);
+      expect(every.containsKey('note'), isFalse);
+      expect(every['onScreenOnly'], isFalse);
+    });
+
+    test('a menu-bar-only walk names the staged-away window and the way out', () async {
+      final bridge = AllWindowsFakeBridge()
+        ..windowsResult = (
+          code: 0,
+          json:
+              '[{"windowId":17900,"pid":42,"name":"AutoClaw",'
+              '"onScreen":false}]',
+        )
+        ..snapshotAppResult = (code: 0, json: menuOnlyWalk);
+      final server = serverWith(bridge);
+
+      final payload = payloadOf(
+        await call(server, 32, 'tools/call', {
+          'name': 'automation_observe',
+          'arguments': {
+            'app': {'pid': 42},
+            'view': {'maxNodes': 4},
+          },
+        }),
+      );
+      final diagnosis = payload['diagnosis'] as Map<String, Object?>;
+      expect(diagnosis['state'], 'windowOffScreen');
+      expect(diagnosis['remedy'], contains('foreground: true'));
+      final meta = payload['walkMeta'] as Map<String, Object?>;
+      expect(meta['appWindows'], 1);
+      expect(meta['windowsOnScreen'], 0);
+      expect(meta['axWindows'], 0);
+      expect(meta['webRootFound'], false);
+    });
+
+    test('a protocol failure carries its native code', () async {
+      final bridge = AllWindowsFakeBridge()
+        ..windowScreenshotResult = (code: 7, bytes: Uint8List(0));
+      final server = serverWith(bridge);
+
+      final response = await call(server, 33, 'tools/call', {
+        'name': 'automation_screenshot',
+        'arguments': {'path': 'unused', 'windowId': 77},
+      });
+      final result = response!['result'] as Map<String, Object?>;
+      expect(result['isError'], isTrue);
+      final blocks = result['content'] as List<Object?>;
+      expect(blocks, hasLength(2));
+      final details = jsonDecode((blocks[1]! as Map<String, Object?>)['text']
+          as String) as Map<String, Object?>;
+      expect(details['kind'], 'protocol');
+      expect(details['code'], 7);
+    });
+  });
+
   test(
     'observe view renders; diff closes the loop; returnState on act',
     () async {
@@ -679,6 +803,28 @@ final class _FakeOsResolvedSession implements ResolvedSession {
 
   @override
   Future<void> detach() async {}
+}
+
+/// A real [MacosDriver] over the driver tests' scripted bridge: the
+/// macOS-only surfaces (off-Space windows, walk diagnosis) are exercised
+/// through the true driver code, not a second fake of it.
+final class _MacosSession implements ResolvedSession {
+  _MacosSession(this.binding, this.driver);
+
+  @override
+  final SessionBinding binding;
+
+  @override
+  final MacosDriver driver;
+
+  @override
+  Uri? get url => null;
+
+  @override
+  BehavioralDriver? asBehavioral() => null;
+
+  @override
+  Future<void> detach() => driver.close();
 }
 
 /// Minimal 1×1 PNG for window capture dimension tests.
