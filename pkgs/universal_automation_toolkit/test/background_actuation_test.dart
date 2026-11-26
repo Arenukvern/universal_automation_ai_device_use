@@ -38,6 +38,10 @@ final class FakeAxDriverBridge implements AxDriverBridge {
   BridgeJsonResult frontmostResult = (code: 0, json: _safariJson);
   int activateResult = 0;
 
+  /// When true, `activateApp` still returns 0 but the app never becomes
+  /// frontmost — macOS declined (another app fullscreen, another Space).
+  bool declineActivation = false;
+
   final calls = <String>[];
   final pressed = <int>[];
   final setValues = <(int, String)>[];
@@ -92,8 +96,11 @@ final class FakeAxDriverBridge implements AxDriverBridge {
     calls.add('activate($pid)');
     lastActivatedPid = pid;
     // Activation moves the event stream's owner, as the real workspace
-    // would — the focus contract's retry observes the new frontmost.
-    frontmostResult = (code: 0, json: _finderJson);
+    // would — unless macOS declines it (`declineActivation`), which is the
+    // measured case: the request posted, the app never came forward.
+    if (!declineActivation) {
+      frontmostResult = (code: 0, json: _finderJson);
+    }
     return activateResult;
   }
 
@@ -541,6 +548,57 @@ void main() {
       final payload = payloadOf(invoked);
       expect(payload['ok'], true);
       expect(payload.containsKey('result'), isFalse);
+    });
+  });
+
+  group('activation honesty (measured 2026-11-26)', () {
+    ToolkitMcpServer serverWith(FakeAxDriverBridge bridge) => ToolkitMcpServer(
+      defaultTransport: AutomationTransport.osAccessibility,
+      factories: {
+        AutomationTransport.osAccessibility: (binding, endpoint, timeout) =>
+            Future<ResolvedSession>.value(
+              _StubSession(
+                binding,
+                driver: BehavioralMacosDriver(
+                  bridge: bridge,
+                  targetPid: 42,
+                ),
+              ),
+            ),
+      },
+    );
+
+    test('a declined activation refuses, and the action is NOT dispatched',
+        () async {
+      final bridge = FakeAxDriverBridge()..declineActivation = true;
+      final server = serverWith(bridge);
+      final refused = await call(server, 50, 'tools/call', {
+        'name': 'automation_act',
+        'arguments': {
+          'action': 'clickAt',
+          'x': 10,
+          'y': 20,
+          'app': {'pid': 42},
+          'foreground': true,
+        },
+      });
+      expect(
+        (refused!['result'] as Map<String, Object?>)['isError'],
+        true,
+        reason: 'a refused activation is a refusal, not an ok',
+      );
+      expect(errorTextOf(refused), contains('activation failed'));
+      expect(
+        bridge.pressed,
+        isEmpty,
+        reason: 'nothing may be dispatched into an app that never took '
+            'focus',
+      );
+      expect(
+        bridge.setValues,
+        isEmpty,
+        reason: 'same for semantic writes',
+      );
     });
   });
 

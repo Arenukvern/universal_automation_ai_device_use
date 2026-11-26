@@ -799,7 +799,16 @@ Future<int> _dispatch(List<String> arguments) async {
         final file = File(command['out'] as String);
         await file.parent.create(recursive: true);
         await file.writeAsBytes(bytes, flush: true);
-        output({'ok': true, 'path': file.path, 'bytes': bytes.length});
+        final captureFacts = driver is CaptureProvenance
+            ? (driver as CaptureProvenance).lastCaptureFacts
+            : null;
+        output({
+          'ok': true,
+          'path': file.path,
+          'bytes': bytes.length,
+          if (captureFacts != null && captureFacts.isNotEmpty)
+            'captureFacts': captureFacts,
+        });
         return exitOk;
       } finally {
         await session.detach();

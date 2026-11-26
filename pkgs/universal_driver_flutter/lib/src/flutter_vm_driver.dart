@@ -21,7 +21,8 @@ import 'flutter_vm_client.dart';
 ///
 /// Every act resolves its locator against a fresh snapshot: refs are only
 /// meaningful per snapshot, so acts observe first.
-final class FlutterVmDriver implements AutomationDriver, ToolResultSource {
+final class FlutterVmDriver
+    implements AutomationDriver, ToolResultSource, CaptureProvenance {
   /// Drives the app behind [client].
   FlutterVmDriver(FlutterVmClient client) : this.custom(client.callExtension);
 
@@ -45,6 +46,17 @@ final class FlutterVmDriver implements AutomationDriver, ToolResultSource {
 
   @override
   Map<String, Object?>? get lastToolResult => _lastToolResult;
+
+  /// The previous capture's bytes, so a repeat can be named (see
+  /// [CaptureProvenance]): an app that is not on screen stops rendering and
+  /// hands back the same frame, which is indistinguishable from "the UI did
+  /// not change" unless the comparison is made.
+  Uint8List? _previousCapture;
+
+  Map<String, Object?>? _captureFacts;
+
+  @override
+  Map<String, Object?>? get lastCaptureFacts => _captureFacts;
 
   /// How long a tap may take to show its effect, before the tier calls it
   /// a change that did not happen.
@@ -217,6 +229,7 @@ final class FlutterVmDriver implements AutomationDriver, ToolResultSource {
   @override
   Future<Uint8List> screenshot() async {
     _ensureOpen();
+    _captureFacts = null;
     final raw = await _call(
       ToolkitWire.viewScreenshots,
       args: {'compress': false},
@@ -228,7 +241,23 @@ final class FlutterVmDriver implements AutomationDriver, ToolResultSource {
       throw const ProtocolException('view_screenshots returned no images');
     }
     // Multi-view apps list every view; the first is the main one.
-    return base64Decode(images.first);
+    final bytes = base64Decode(images.first);
+    final previous = _previousCapture;
+    final identical = previous != null && _sameBytes(previous, bytes);
+    _previousCapture = bytes;
+    _captureFacts = {
+      // The honest signal: not "fresh" (unknowable here) but "this frame is
+      // byte-identical to the one before it", which is what a caller needs
+      // before concluding that nothing changed.
+      'identicalToPrevious': identical,
+      'capturedAt': DateTime.now().toUtc().toIso8601String(),
+      if (identical)
+        'note':
+            'identical to the previous capture — an app whose window is not '
+            'on screen stops rendering, so this may be a stale frame; verify '
+            'with the semantic tree, not pixels',
+    };
+    return bytes;
   }
 
   @override
@@ -357,6 +386,14 @@ final class FlutterVmDriver implements AutomationDriver, ToolResultSource {
     'tappable' || 'longPressable' || 'widget' || null => 'generic',
     _ => type.toLowerCase(),
   };
+
+  static bool _sameBytes(Uint8List a, Uint8List b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
 
   Map<String, Object?> _unwrap(Map<String, dynamic> raw) =>
       (raw['data'] ?? raw) as Map<String, Object?>;

@@ -1079,7 +1079,21 @@ final class ToolkitMcpServer {
       if (arguments['foreground'] != true) rethrow;
       final driver = session.driver;
       if (driver is! OsActivator) rethrow;
-      await (driver as OsActivator).activate(error.targetPid);
+      try {
+        await (driver as OsActivator).activate(error.targetPid);
+      } on ProtocolException catch (failure) {
+        // The rung refused: the app is NOT frontmost, so the action must
+        // not be retried into it. Answering `activated` here is how a
+        // focus steal used to look like progress while nothing happened.
+        throw McpToolError(
+          'focus contract: activation failed — ${failure.message}',
+          details: {
+            'kind': 'protocol',
+            'focusContract': 'activationFailed',
+            ...failure.details,
+          },
+        );
+      }
       await driver.perform(automationAction);
       return {'ok': true, 'focusContract': 'activated'};
     }
@@ -1644,6 +1658,12 @@ final class ToolkitMcpServer {
       'path': file.path,
       'bytes': bytes.length,
       ...windowFacts,
+      // What the frame IS, when the tier can say: an app that is not on
+      // screen stops rendering and hands back its last frame, which reads
+      // exactly like "the UI did not change" (measured 2026-11-26).
+      if (driver case final CaptureProvenance provenance)
+        if (provenance.lastCaptureFacts case final facts? when facts.isNotEmpty)
+          'captureFacts': facts,
       if (imageBlocks.isNotEmpty) '_imageContent': imageBlocks.single,
     };
   }

@@ -171,6 +171,22 @@ Space, or drive it without pixels). Measured 2026-11-26: six such clicks had
 returned `ok` with zero pixel change. Coordinates are window-local **points**,
 not image pixels, whatever `pixelInjection` says.
 
+**`foreground: true` now verifies, and refuses when activation is declined.**
+`activateApp` returning 0 means the request was posted, not that the app came
+forward. The rung now waits a bounded window for the app to become frontmost
+and answers `activation failed … the action was NOT dispatched` otherwise.
+Measured: three activations had reported success while `list_apps` still named
+another app active. The action is never retried into an app that never took
+focus.
+
+**Pixels can be stale; the receipt says so.** An app whose window is not on
+screen stops rendering and hands back its last frame, which reads exactly like
+"the UI did not change". Every VM-tier capture now carries `captureFacts`:
+`identicalToPrevious` plus a note when true. Measured in one session: three
+captures, identical bytes (906421), even after the pane switched to Boards —
+while the semantic tree already read `coordination / requested (0)`. Verify with
+semantics, not pixels.
+
 
 
 ## Optional browser tier (ADR 0003)

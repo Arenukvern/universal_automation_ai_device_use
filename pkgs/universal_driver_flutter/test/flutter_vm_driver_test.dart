@@ -181,6 +181,37 @@ void main() {
     expect(d.lastToolResult, isNull);
   });
 
+  test('a repeat capture names itself identical — the stale-frame signal',
+      () async {
+    final canned = _Canned();
+    final d = await driver(canned);
+    await d.screenshot();
+    expect(d.lastCaptureFacts?['identicalToPrevious'], isFalse);
+    // The same frame again: an app that is not on screen stops rendering,
+    // so this is exactly what a stale capture looks like.
+    await d.screenshot();
+    expect(d.lastCaptureFacts?['identicalToPrevious'], isTrue);
+    expect(d.lastCaptureFacts?['note'], contains('stale'));
+    expect(d.lastCaptureFacts?['capturedAt'], isA<String>());
+  });
+
+  test('a changed frame clears the stale signal', () async {
+    final canned = _Canned();
+    final d = await driver(canned);
+    await d.screenshot();
+    await d.screenshot();
+    expect(d.lastCaptureFacts?['identicalToPrevious'], isTrue);
+    // A different image (another base64 payload) is not a repeat.
+    canned.override = (name, args) => name == ToolkitWire.viewScreenshots
+        ? const {
+            'data': {'images': ['aGVsbG8h']},
+          }
+        : null;
+    await d.screenshot();
+    expect(d.lastCaptureFacts?['identicalToPrevious'], isFalse);
+    expect(d.lastCaptureFacts?.containsKey('note'), isFalse);
+  });
+
   test('type enters text by ref; submit presses Enter', () async {
     final canned = _Canned();
     final d = await driver(canned);

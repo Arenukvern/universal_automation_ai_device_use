@@ -368,6 +368,15 @@ class MacosDriver
 
   /// Brings the application with [pid] to the front.
   @override
+  /// Makes [pid] frontmost, and refuses unless it actually is.
+  ///
+  /// `activateApp` returning 0 means the REQUEST was posted, not that the
+  /// app came forward: macOS can decline (another app fullscreen, the
+  /// window on another Space), and the caller would then retry its action
+  /// into an app that never took focus. Measured 2026-11-26: three
+  /// activations reported success while `list_apps` still named another app
+  /// as active. Activation is asynchronous, so the check waits a bounded
+  /// window for the frontmost pid to become [pid].
   Future<void> activate(int pid) async {
     _ensureOpen();
     final code = bridge.activateApp(pid);
@@ -377,6 +386,25 @@ class MacosDriver
     if (code != 0) {
       throw ProtocolException('activate failed', code: code);
     }
+    const step = Duration(milliseconds: 60);
+    const budget = Duration(milliseconds: 1500);
+    final deadline = DateTime.now().add(budget);
+    int? frontmostPid;
+    do {
+      frontmostPid = (await frontmost()).pid;
+      if (frontmostPid == pid) return;
+      await Future<void>.delayed(step);
+    } while (DateTime.now().isBefore(deadline));
+    throw ProtocolException(
+      'pid $pid did not become frontmost within '
+      '${budget.inMilliseconds}ms (frontmost: $frontmostPid) — macOS '
+      'declined the activation, so the action was NOT dispatched',
+      code: 8,
+      details: {
+        'focusContract': 'activationFailed',
+        'frontmostPid': frontmostPid,
+      },
+    );
   }
 
   /// Launches (or activates, if already running) [bundleId]; returns the
