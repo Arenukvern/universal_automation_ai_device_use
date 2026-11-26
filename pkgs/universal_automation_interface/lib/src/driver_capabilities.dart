@@ -69,10 +69,14 @@ class DriverCapabilities {
   ///
   /// - keyboard: `TypeAction`, `KeyPressAction` — always covered.
   /// - scroll: `ScrollAction` — covered when the session is anchored.
-  /// - pointer: `ClickAtAction` — covered when it carries a `windowId`
-  ///   (window-local coordinates; `pixelInjection: true` posts real
-  ///   events, the semantic default presses the AX element at the
-  ///   point). GLOBAL pointer verbs (`clickAt` without a windowId,
+  /// - pointer, SEMANTIC (the background default): `ClickAtAction` with a
+  ///   `windowId` and no `pixelInjection` is an AX hit-test
+  ///   (`AXUIElementCopyElementAtPosition`) plus the element's action — no
+  ///   focus, no visible window, no synthesized event. A hit that resolves to
+  ///   another application refuses rather than pressing a stranger's button.
+  /// - pointer, EVENTS: `pixelInjection: true` posts real pointer events and
+  ///   needs the window on the current Space (refuses with the reason
+  ///   otherwise). GLOBAL pointer verbs (`clickAt` without a windowId,
   ///   `MoveAction`, `DragAction`) carry screen coordinates and stay
   ///   focus-bound: they need `foreground: true` (ADR 0064 ladder).
   ///

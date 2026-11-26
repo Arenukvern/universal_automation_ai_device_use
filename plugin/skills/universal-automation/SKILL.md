@@ -164,12 +164,33 @@ the toolkit's own `awaitChange` with every tap and text entry and refuses with
 `settled: false`. Construct the driver with `verifyTaps: false` only for an app
 whose taps legitimately change no semantics.
 
-**A window that is off screen cannot be clicked (refused, not absorbed).**
-`clickAt` with a `windowId` now refuses with the window's state — another
-Space, minimized or hidden — and names the two ways out (bring the app to this
-Space, or drive it without pixels). Measured 2026-11-26: six such clicks had
-returned `ok` with zero pixel change. Coordinates are window-local **points**,
-not image pixels, whatever `pixelInjection` says.
+**Two `clickAt` paths on the OS tier — they are not equivalent.**
+
+- `clickAt {windowId, x, y}` **without** `pixelInjection` → the semantic path:
+the point is hit-tested against the system-wide AX tree
+(`AXUIElementCopyElementAtPosition`) and the element's action is performed.
+No focus, no visible window needed, no synthesized event. **This is the
+background default.** It also enforces the anchor: a hit that resolves to
+another application refuses (`window-local clickAt hit pid X, expected
+anchored pid Y`) instead of pressing a stranger's button.
+- `pixelInjection: true` → real pointer events posted to the pid. Needs the
+window on the current Space; refuses with the reason otherwise.
+
+This is the same split Codex computer use uses, and it is why that product
+works in the background: its service imports `SCStream` / `SCContentFilter`
+(observation) and `AXUIElementPerformAction` /
+`AXUIElementCopyElementAtPosition` (actuation) — and **no** `CGEventPost`, no
+`CGEventPostToPid`, no `CGWarpMouseCursorPosition` (measured 2026-11-26 from
+`~/.codex/computer-use`). The small window it shows is the stream, not the
+surface being clicked.
+
+**A window that is off screen cannot be clicked with pixels (refused, not
+absorbed).** `clickAt` with a `windowId` and `pixelInjection: true` now refuses
+with the window's state — another Space, minimized or hidden — and names the
+two ways out (bring the app to this Space, or drive it without pixels). Measured
+2026-11-26: six such clicks had returned `ok` with zero pixel change.
+Coordinates are window-local **points**, not image pixels, whatever
+`pixelInjection` says.
 
 **`foreground: true` now verifies, and refuses when activation is declined.**
 `activateApp` returning 0 means the request was posted, not that the app came
