@@ -9,9 +9,16 @@ import 'package:universal_driver_flutter/universal_driver_flutter.dart';
 
 final class _Canned {
   final calls = <(String, Map<String, Object?>)>[];
-  Map<String, Object?> respond(String name, Map<String, Object?> args) =>
-      switch (name) {
-        ToolkitWire.semanticSnapshot => const {
+
+  /// Per-test override: return a response map, or null to fall through.
+  Map<String, Object?>? Function(String name, Map<String, Object?> args)?
+  override;
+
+  Map<String, Object?> respond(String name, Map<String, Object?> args) {
+    final custom = override?.call(name, args);
+    if (custom != null) return custom;
+    return switch (name) {
+      ToolkitWire.semanticSnapshot => const {
           'data': {
             'snapshot_id': 7,
             'nodes': [
@@ -27,14 +34,15 @@ final class _Canned {
             ],
           },
         },
-        ToolkitWire.viewScreenshots => const {
+      ToolkitWire.viewScreenshots => const {
           'data': {'images': ['aGVsbG8=']},
         },
-        ToolkitWire.navigate => {'data': {'success': false, 'error': 'unknown'}},
-        ToolkitWire.pressKey => const {'data': {'success': true}},
-        ToolkitWire.scroll => {'data': {'success': false, 'error': 'bad', 'hint': 'use down'}},
-        _ => const {'data': {'success': true}},
-      };
+      ToolkitWire.navigate => {'data': {'success': false, 'error': 'unknown'}},
+      ToolkitWire.pressKey => const {'data': {'success': true}},
+      ToolkitWire.scroll => {'data': {'success': false, 'error': 'bad', 'hint': 'use down'}},
+      _ => const {'data': {'success': true}},
+    };
+  }
 
   ExtensionCall get call => (name, {args = const {}}) async {
     calls.add((name, args));
@@ -71,14 +79,37 @@ void main() {
     );
     final tap = canned.calls.last;
     expect(tap.$1, ToolkitWire.tapWidget);
-    expect(tap.$2, {'ref': 's_2'});
+    expect(tap.$2['ref'], 's_2');
+    // The change-await rides every tap by default: the tier answers
+    // "dispatched" separately from "the tree moved" (2026-11-26).
+    expect(tap.$2['awaitChange'], isA<Map<String, Object?>>());
+  });
+
+  test('a tap the app reports as unchanging refuses loudly', () async {
+    final canned = _Canned()
+      ..override = (name, args) => name == ToolkitWire.tapWidget
+          ? const {
+              'data': {'success': true, 'settled': false, 'observedAfterMs': 1600},
+            }
+          : null;
+    final d = await driver(canned);
+    expect(
+      () => d.perform(const ClickAction(css: 's_2')),
+      throwsA(
+        isA<ProtocolException>().having(
+          (e) => e.message,
+          'message',
+          contains('did not change'),
+        ),
+      ),
+    );
   });
 
   test('click by label substring resolves the ref', () async {
     final canned = _Canned();
     final d = await driver(canned);
     await d.perform(const ClickAction(css: 'submit'));
-    expect(canned.calls.last.$2, {'ref': 's_2'});
+    expect(canned.calls.last.$2['ref'], 's_2');
   });
 
   test('role and name compose', () async {
@@ -87,7 +118,7 @@ void main() {
     // Only a textbox labeled Email exists; role must not degrade to
     // name-only matching.
     await d.perform(const ClickAction(role: 'textbox', name: 'email'));
-    expect(canned.calls.last.$2, {'ref': 's_1'});
+    expect(canned.calls.last.$2['ref'], 's_1');
     expect(
       () => d.perform(const ClickAction(role: 'button', name: 'email')),
       throwsA(isA<ElementNotFoundException>()),
@@ -103,7 +134,9 @@ void main() {
       containsAll([ToolkitWire.enterText, ToolkitWire.pressKey]),
     );
     final enter = canned.calls.where((c) => c.$1 == ToolkitWire.enterText).single;
-    expect(enter.$2, {'ref': 's_1', 'text': 'a@b.c'});
+    expect(enter.$2['ref'], 's_1');
+    expect(enter.$2['text'], 'a@b.c');
+    expect(enter.$2['awaitChange'], isA<Map<String, Object?>>());
   });
 
   test('type without a locator is refused', () async {

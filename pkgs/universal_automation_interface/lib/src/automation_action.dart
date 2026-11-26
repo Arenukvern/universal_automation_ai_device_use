@@ -153,8 +153,16 @@ final class ClickAtAction extends AutomationAction {
   /// Y in surface coordinates.
   final double y;
 
-  /// When set, coordinates are window-local (points or image pixels when
-  /// [pixelInjection] is true — see UA ADR 0008).
+  /// When set, coordinates are window-local **points** (the window's own
+  /// origin at 0,0); the driver maps them to screen points by adding the
+  /// window bounds. See UA ADR 0008.
+  ///
+  /// This doc used to promise "image pixels when [pixelInjection] is true".
+  /// It is not: `_screenPointForWindowLocal` adds the values straight to the
+  /// window bounds, so a caller following the old text would click at twice
+  /// the intended offset on a Retina display. [pixelInjection] selects the
+  /// real-event pointer path (move/press to the pid) instead of the semantic
+  /// AX press at the point — it does not change units.
   final int? windowId;
 
   /// When true with [windowId], maps window-local coords to screen space

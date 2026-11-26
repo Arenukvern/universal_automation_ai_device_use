@@ -41,7 +41,7 @@ commands, oka calls, arbitrary checks.
 | `automation_observe`         | Semantic snapshot of a surface (read-only). Pass `view` (`{subtreeOf, identifierPrefix, fields, maxNodes, panes}`) for a rendered, ref-stable observation instead of the raw tree; `diff: true` adds +/-/~ rows against the previous viewed observation (ADR 0052). |
 | `automation_act`             | navigate/click/type/key/scroll/evaluate/invoke; optional `profile` (ADR-0044 humanized delivery) + `seed`; `returnState: true` attaches the post-action state render — act + observe in one call.                                                                   |
 | `automation_verify`          | Checks: `{exists: {role?, name?}}`, `{absent: …}`, `{value: {locator, equals/contains}}`, `{urlContains: s}`.                                                                                                                                                       |
-| `automation_screenshot`      | PNG to a local path (opt-in pixels; the semantic channel is primary). `fullPage`, `maxPx`, `format`/`quality` choose how much and how large; `targetId`/`targetUrl`/`targetTitle` pick the browser tab.                                                             |
+| `automation_screenshot`      | PNG to a local path (opt-in pixels; the semantic channel is primary). `fullPage`, `maxPx`, `format`/`quality` choose how much and how large; `targetId`/`targetUrl`/`targetTitle` pick the browser tab. An **`app` anchor captures that application's window** (returns `windowId`, `bounds`, `clickWith`); no anchor means the main display. |
 | `automation_list_apps`       | macOS tier: running, anchorable apps — feed a row into any OS call's `app` argument (background observe/act, ADR 0064).                                                                                                                                             |
 | `automation_request_consent` | Ask the OS for a grant the tier needs (`accessibility` for the app tree, `screenRecording` for pixels). The OS shows its own prompt; a capture never raises it by itself.                                                                                           |
 | `automation_validate_plan`   | Fail-closed snapshot validation.                                                                                                                                                                                                                                    |
@@ -66,6 +66,92 @@ arguments the server uses its `serve` default (`--cdp <base>`, or
    so). With none configured, desktop `navigate` opens the OS default
    browser — an **untracked** surface: observe it by anchoring the
    browser app, drive it by configuring a tier (below).
+
+## Background operation (no focus shift)
+
+The OS tier can work an app you are not looking at. The rungs, measured:
+
+1. **Semantic (best):** `automation_observe` with an `app` anchor, then
+   `click`/`setValue`/`elementAction` by role/name — AX actions act below
+   the focus layer. Needs the app to expose an AX tree.
+2. **Window-local pointer:** `automation_screenshot {app: {pid}}` returns a
+   `windowId`; then
+   `automation_act {action: "clickAt", windowId, x, y, pixelInjection: true}`
+   maps window points to screen space and posts to the target pid.
+3. **Keyboard / scroll:** `type`, `key`, `scroll` on an anchored session post
+   to the pid.
+4. **Last resort:** `foreground: true` — an explicit opt-in that activates the
+   app and records the cost (`focusContract: activated`).
+
+Rules that keep this honest: a **global** pointer verb (`clickAt` with no
+`windowId`, `moveTo`, `drag`) is still the HID stream and refuses with
+`foregroundRequired` on a background anchor. A post is fire-and-forget — the
+receipt proves macOS accepted the event, not that the app reacted: verify with
+a fresh observation. An anchored screenshot refuses when the app has no window
+(pass `listWindows: true, onScreenOnly: false` to see what the window server
+holds) instead of quietly returning the display.
+
+## Flutter apps (desktop / mobile, debug)
+
+A Flutter app's AX tree is empty until semantics are enabled — an OS-tier
+anchor sees the menu bar and nothing else. Two ways through:
+
+- **The app's own agent tools (rung 0 — try this first):** a debug app built on
+the Flutter MCP toolkit publishes `agent_catalog` / `agent_invoke` over the VM
+service, so an app that registers shell or domain tools for agents can be driven
+by tool call. `automation_act {action: "invoke", name: "shell_open_tab",
+args: {"id": "boards"}, returnState: true}` — no pointer, no focus, no visible
+window, no TCC grant. Measured 2026-11-26: this switched Last Answer's pane
+while the app was `active: false` and every window read `onScreen: false`.
+Discover the names with `{action: "invoke", name: "…"}` guesses or the app's
+docs; a refusal names the registry miss.
+- **Instrumented tier (preferred in debug):** attach the app's Flutter MCP
+toolkit server and drive it over the VM service — semantic snapshot plus
+`tap`/`enterText` by ref, no OS events, no focus, no TCC grants. `serve --vm
+<uri>` / `transport: "vmService"`.
+- **Semantics + OS tier:** with app semantics enabled the widget tree
+materializes in AX and rungs 1-2 above work without the VM service.
+
+Coordinates against a Flutter app with no semantics and no VM service are the
+only remaining route — and they are blind.
+
+**Measured 2026-11-25 (Last Answer, semantics on):** the macOS AX tier still
+walked only the menu bar (166 nodes, zero widget names) — enabling semantics
+in the app did not make the widget tree visible to AX. The VM tier, by
+contrast, read the live widget tree immediately.
+
+**A VM-tier tap receipt is not proof of a hit.** The driver resolves a
+locator strictly (a miss throws `ElementNotFoundException`) and then calls
+`ext.mcp.toolkit.tap_widget`; the extension answers `success: true` when it
+dispatched a tap at the node's rect — including a node that is scrolled out
+of its strip, where the tap lands on nothing. Observed: tapping
+`view.tab.boards` returned ok twice while the pane never changed. Read the
+post-action state (or observe again) before believing an act on this tier.
+
+**Use `expectChange: true` (added 2026-11-26).** It makes the receipt
+falsifiable by the tools rather than by your attention: the server
+fingerprints the semantic tree before and after (waiting `settleMs`, default
+400) and answers `ok: false, reason: "noChange"` when the tree did not move.
+Reach for it on every act whose whole point is a visible result — a tab, a
+button, a submit. `noChange` is evidence, not a verdict about the app: the
+target may be scrolled out, covered, or reachable only by another tier, so
+observe before retrying. Leave it off when no change is expected (selecting
+the already-active tab, a no-op toggle).
+
+**On the VM tier, taps self-verify (2026-11-26).** `FlutterVmDriver` now sends
+the toolkit's own `awaitChange` with every tap and text entry and refuses with
+"was dispatched but the widget tree did not change" when the app reports
+`settled: false`. Construct the driver with `verifyTaps: false` only for an app
+whose taps legitimately change no semantics.
+
+**A window that is off screen cannot be clicked (refused, not absorbed).**
+`clickAt` with a `windowId` now refuses with the window's state — another
+Space, minimized or hidden — and names the two ways out (bring the app to this
+Space, or drive it without pixels). Measured 2026-11-26: six such clicks had
+returned `ok` with zero pixel change. Coordinates are window-local **points**,
+not image pixels, whatever `pixelInjection` says.
+
+
 
 ## Optional browser tier (ADR 0003)
 
@@ -177,6 +263,12 @@ universal-automation screenshot --cdp http://127.0.0.1:9222 --out /tmp/s.png
 universal-automation screenshot --cdp http://127.0.0.1:9222 --out /tmp/full.png --full-page
 universal-automation screenshot --cdp http://127.0.0.1:9222 --out /tmp/s.jpg --format jpeg --quality 80
 universal-automation screenshot --cdp http://127.0.0.1:9222 --out /tmp/tab.png --target-url /checkout
+# Instrumented tier: the app's OWN agent tool over the VM service — no pointer,
+# no visible window, no TCC grant (the highest background rung):
+universal-automation act --vm http://127.0.0.1:PORT/TOKEN=/ \
+  --invoke shell_open_tab --arg id=boards --return-state
+# An anchored capture of one app's window (returns its windowId + bounds):
+universal-automation screenshot --os --app pid=50548 --out /tmp/win.png
 universal-automation run      --plan plan.yaml --scenario checkout --out /tmp/out
 universal-automation run      --plan plan.yaml --handles-dir ~/.oka/handles
 universal-automation serve    --cdp http://127.0.0.1:9222   # MCP stdio

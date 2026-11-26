@@ -31,6 +31,21 @@ abstract final class ToolkitWire {
 
   /// Base64 screenshots of all views; `compress: false` keeps PNG bytes.
   static const String viewScreenshots = '$prefix.view_screenshots';
+
+  /// The app's own agent surface (ADR-0017): the registry of tools the app
+  /// registers for agents, and the dispatcher for one of them.
+  ///
+  /// These are the highest tier for background work: a tool call crosses a
+  /// socket, so it needs no visible window, no pointer event and no focus —
+  /// measured 2026-11-26, a `shell_open_tab` call switched Last Answer's
+  /// pane while the app had no on-screen window and was not the active app.
+  static const String agentCatalog = '$prefix.agent_catalog';
+
+  /// Invokes one registered tool by name; `json` carries its arguments.
+  ///
+  /// The envelope is the app-side handler's (`{name, json}`), not this
+  /// client's choice — see `mcp_toolkit_extensions.dart` (agent_invoke).
+  static const String agentInvoke = '$prefix.agent_invoke';
 }
 
 /// Call signature of one VM service extension invocation — the seam tests

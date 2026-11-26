@@ -64,10 +64,20 @@ class DriverCapabilities {
   /// False means those actions refuse loudly.
   final bool semanticWrite;
 
-  /// Keyboard events (`TypeAction`, `KeyPressAction`) can be delivered
-  /// to an anchored background target without moving focus (ADR 0064
-  /// rung — macOS `CGEventPostToPid`). Pointer/scroll verbs are not
-  /// covered: they carry global screen coordinates.
+  /// Delivery to an anchored background target without moving focus
+  /// (ADR 0064 rung — macOS `CGEventPostToPid`):
+  ///
+  /// - keyboard: `TypeAction`, `KeyPressAction` — always covered.
+  /// - scroll: `ScrollAction` — covered when the session is anchored.
+  /// - pointer: `ClickAtAction` — covered when it carries a `windowId`
+  ///   (window-local coordinates; `pixelInjection: true` posts real
+  ///   events, the semantic default presses the AX element at the
+  ///   point). GLOBAL pointer verbs (`clickAt` without a windowId,
+  ///   `MoveAction`, `DragAction`) carry screen coordinates and stay
+  ///   focus-bound: they need `foreground: true` (ADR 0064 ladder).
+  ///
+  /// A post is fire-and-forget, so an anchored action's receipt is not
+  /// proof the app reacted — verify with an observation.
   final bool pidScopedEvents;
 
   /// `NavigateAction` succeeds: either the driver drives an instrumented

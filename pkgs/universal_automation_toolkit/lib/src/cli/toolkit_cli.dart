@@ -105,6 +105,42 @@ CaptureRequest _captureRequest(ArgResults command) {
   }
 }
 
+/// Captures the anchored application's main window (the MCP path's law,
+/// measured 2026-11-26): on-screen first, then largest area, because a
+/// palette or a tooltip is never the surface the caller means.
+///
+/// Refuses — never falls back to the display — when the app has no window:
+/// a display frame passed off as the app is the defect this replaces.
+Future<List<int>> _anchoredWindowBytes(
+  MacosDriver macos, {
+  required String path,
+  int maxPx = 0,
+}) async {
+  final pid = macos.targetPid ?? 0;
+  if (pid == 0) {
+    throw const UsageException(
+      'the app anchor did not resolve to one running pid — pass '
+      '--app pid=<n>, or --window-id <id>',
+    );
+  }
+  final known = await macos.windows(pid: pid, onScreenOnly: false);
+  if (known.isEmpty) {
+    throw UsageException(
+      'the anchored app (pid $pid) has no window to capture — list them '
+      'with --list-windows (then pass --window-id)',
+    );
+  }
+  final visible = known.where((w) => w.onScreen != false).toList();
+  final candidates = visible.isEmpty ? known : visible;
+  double area(OsWindowRecord window) =>
+      (window.bounds?.width ?? 0) * (window.bounds?.height ?? 0);
+  var main = candidates.first;
+  for (final window in candidates) {
+    if (area(window) > area(main)) main = window;
+  }
+  return macos.windowScreenshot(main.windowId, maxPx: maxPx);
+}
+
 /// Captures with the requested options, translating a tier's refusal into
 /// a usage error that names the route out.
 Future<List<int>> _capture(
@@ -747,6 +783,18 @@ Future<int> _dispatch(List<String> arguments) async {
         }
         final bytes = windowId != null
             ? await macos!.windowScreenshot(int.parse(windowId), maxPx: maxPx)
+            : macos != null && options['app'] != null
+            // The anchored surface (the MCP path's law, measured
+            // 2026-11-26): `--app` names an app, so the capture must be
+            // THAT app's window. Without this the flag was silently
+            // dropped here and the display grab answered — a picture of
+            // whatever was frontmost, which is how a cline browser
+            // showed up for `--app pid=<last_answer>`.
+            ? await _anchoredWindowBytes(
+                macos,
+                path: command['out'] as String,
+                maxPx: maxPx,
+              )
             : await _capture(request, driver);
         final file = File(command['out'] as String);
         await file.parent.create(recursive: true);

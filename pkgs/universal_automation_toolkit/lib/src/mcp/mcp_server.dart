@@ -857,6 +857,16 @@ final class ToolkitMcpServer {
     final session = await _session(arguments, affinityVerb: action);
     final agentId = _agentId(arguments);
     final profileName = arguments['profile'];
+    // The closing read's baseline (measured 2026-11-26). A tier can answer
+    // "dispatched" and still have hit nothing — a Flutter tap on a node
+    // scrolled out of its strip is the observed case: `tap_widget` returned
+    // success, the pane never changed. `expectChange: true` makes the
+    // caller's expectation falsifiable: the server fingerprints the state
+    // before and after and reports `noChange` instead of a bare ok.
+    final expectChange = arguments['expectChange'] == true;
+    final changeBaseline = expectChange
+        ? _stateFingerprint(await session.driver.snapshot())
+        : null;
     Map<String, Object?> payload;
     if (profileName == null) {
       payload = {
@@ -932,6 +942,34 @@ final class ToolkitMcpServer {
       payload = {'ok': true, 'action': action, 'behavior': outcome.toJson()};
     }
     payload = _withConsoleTail(payload, action, session.driver);
+    if (changeBaseline != null) {
+      // Settle first: an action that starts a rebuild or a short animation
+      // must not read as "nothing happened" merely because the frame was
+      // sampled too early.
+      final settleMs = arguments['settleMs'] is int
+          ? arguments['settleMs']! as int
+          : 400;
+      if (settleMs > 0) {
+        await Future<void>.delayed(Duration(milliseconds: settleMs));
+      }
+      final after = _stateFingerprint(await session.driver.snapshot());
+      if (after == changeBaseline) {
+        return {
+          ...payload,
+          'ok': false,
+          'expectChange': true,
+          'reason': 'noChange',
+          'message':
+              'the action was dispatched but the semantic tree did not '
+              'change in ${settleMs}ms: the receipt proves dispatch, not a '
+              'hit. The target may be scrolled out of view, covered, or '
+              'reachable only by another tier — inspect the state (observe) '
+              'before retrying, or drop expectChange when no change is '
+              'expected.',
+          'settleMs': settleMs,
+        };
+      }
+    }
     // Event-plane presence (ADR 0010): who acted, where, what. Soft
     // collision warnings ride the same receipt — never a refusal.
     payload = {
@@ -1378,6 +1416,26 @@ final class ToolkitMcpServer {
   static bool _isOnScreen(OsWindowRecord window) =>
       window is! MacosWindow || window.onScreen != false;
 
+  /// Identity of a rendered state for the `expectChange` verdict: the
+  /// ordered role/name/value triple of every node, and the node count.
+  ///
+  /// Deliberately coarse — it answers "did the surface move?" and never
+  /// pretends to diff. Refs are left out because a tier may renumber them
+  /// per snapshot (a renumbering is not a change the caller made).
+  static String _stateFingerprint(Snapshot snapshot) {
+    final buffer = StringBuffer()..write('${snapshot.nodes.length}|');
+    for (final node in snapshot.nodes) {
+      buffer
+        ..write(node.role)
+        ..write('\u0001')
+        ..write(node.name ?? '')
+        ..write('\u0001')
+        ..write(node.value ?? '')
+        ..write('\u0002');
+    }
+    return buffer.toString();
+  }
+
   Future<Map<String, Object?>> _screenshot(
     Map<String, Object?> arguments,
   ) async {
@@ -1441,6 +1499,15 @@ final class ToolkitMcpServer {
 
     final path = arguments['path'];
     Uint8List bytes;
+    // The ADR 0064 amendment (measured 2026-11-25): an APP ANCHOR names a
+    // surface, so it must capture THAT application's window. It used to
+    // fall through to the main-display grab, which silently returned the
+    // frontmost window — an anchored "look at app X" answered with a
+    // picture of some other app, and never handed back the windowId the
+    // window-local click path needs. Refuse-not-degrade: an anchor with
+    // no window refuses and names `listWindows`, never a display frame
+    // passed off as the app.
+    Map<String, Object?> windowFacts = const {};
     if (arguments['windowId'] != null) {
       if (arguments['windowId'] is! int) {
         throw const McpToolError('windowId must be an integer');
@@ -1457,6 +1524,75 @@ final class ToolkitMcpServer {
         arguments['windowId']! as int,
         maxPx: maxPx,
       );
+      windowFacts = {'surface': 'window', 'windowId': arguments['windowId']};
+    } else if (arguments['app'] != null) {
+      if (path is! String || path.isEmpty) {
+        throw const McpToolError('automation_screenshot needs a path');
+      }
+      // `OsWindowCapture` is the window-surface face of a driver; the
+      // explicit cast is this file's existing pattern for it.
+      if (driver is! OsWindowCapture) {
+        throw const McpToolError(
+          'an app anchor captures that application\'s window; it needs the '
+          'OS tier (transport "osAccessibility") — this transport has no '
+          'window surface',
+        );
+      }
+      final capture = driver as OsWindowCapture;
+      final anchoredPid = driver is MacosDriver ? (driver.targetPid ?? 0) : 0;
+      if (anchoredPid == 0) {
+        throw const McpToolError(
+          'the app anchor did not resolve to one running pid — pass '
+          'app: {pid: N} or capture an explicit windowId',
+        );
+      }
+      final known = driver is MacosDriver
+          ? await _allWindows(driver, anchoredPid)
+          : await capture.windows(pid: anchoredPid);
+      if (known.isEmpty) {
+        throw McpToolError(
+          'the anchored app (pid $anchoredPid) has no window to capture — '
+          'call automation_screenshot with {listWindows: true, pid: '
+          '$anchoredPid, onScreenOnly: false} to see what the window '
+          'server holds',
+        );
+      }
+      // The app's main window: on-screen first (an off-Space window still
+      // captures, but the visible one is what the caller means), then the
+      // largest area — a panel or a tooltip is never the surface.
+      double area(OsWindowRecord window) =>
+          (window.bounds?.width ?? 0) * (window.bounds?.height ?? 0);
+      final visible = known.where(_isOnScreen).toList(growable: false);
+      final candidates = visible.isEmpty ? known : visible;
+      // A plain loop, not reduce: `candidates` carries the driver's own
+      // runtime list type (MacosWindow), and reduce's combiner is
+      // invariant — the typed fold is clearer and avoids the variance.
+      var main = candidates.first;
+      for (final window in candidates) {
+        if (area(window) > area(main)) main = window;
+      }
+      bytes = await capture.windowScreenshot(main.windowId, maxPx: maxPx);
+      windowFacts = {
+        'surface': 'window',
+        'windowId': main.windowId,
+        'window': main.name,
+        if (main.bounds != null)
+          'bounds': {
+            'left': main.bounds!.left,
+            'top': main.bounds!.top,
+            'width': main.bounds!.width,
+            'height': main.bounds!.height,
+          },
+        if (candidates.length > 1) 'otherWindows': candidates.length - 1,
+        if (visible.isEmpty) 'windowOffScreen': true,
+        // The coordinates a window-local click needs, spelled out: the
+        // whole point of handing back a windowId.
+        'clickWith': {
+          'action': 'clickAt',
+          'windowId': main.windowId,
+          'pixelInjection': true,
+        },
+      };
     } else {
       if (path is! String || path.isEmpty) {
         throw const McpToolError('automation_screenshot needs a path');
@@ -1496,6 +1632,7 @@ final class ToolkitMcpServer {
       'ok': true,
       'path': file.path,
       'bytes': bytes.length,
+      ...windowFacts,
       if (imageBlocks.isNotEmpty) '_imageContent': imageBlocks.single,
     };
   }
@@ -1974,6 +2111,21 @@ final class ToolkitMcpServer {
               'description':
                   'Return the post-action semantic state render with the '
                   'result.',
+            },
+            'expectChange': {
+              'type': 'boolean',
+              'description':
+                  'Falsify the action: fingerprint the semantic state before '
+                  'and after, and answer ok:false / reason:noChange when the '
+                  'tree did not move. A dispatch receipt is not a hit (a tap '
+                  'on a scrolled-out node is the measured case).',
+            },
+            'settleMs': {
+              'type': 'integer',
+              'description':
+                  'expectChange: how long to wait before the closing read '
+                  '(default 400) so a rebuild or short animation is not read '
+                  'as nothing happening.',
             },
             ...transportOverride,
             'profile': {

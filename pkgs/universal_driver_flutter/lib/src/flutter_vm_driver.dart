@@ -26,9 +26,26 @@ final class FlutterVmDriver implements AutomationDriver {
   FlutterVmDriver(FlutterVmClient client) : this.custom(client.callExtension);
 
   /// Drives through a custom [ExtensionCall] (tests, alternate transports).
-  FlutterVmDriver.custom(this._call);
+  ///
+  /// [verifyTaps] sends the toolkit's own `awaitChange` with every tap and
+  /// text entry, so "dispatched" is answered separately from "the tree
+  /// moved". The extension reports `settled: false` when nothing changed —
+  /// the measured failure mode of a tap on a node that is scrolled out of
+  /// its strip (2026-11-26: `ok` twice, pane never changed). Turn it off
+  /// only for apps whose taps legitimately change no semantics.
+  FlutterVmDriver.custom(this._call, {this.verifyTaps = true});
 
   final ExtensionCall _call;
+
+  /// Whether tap/text entries carry the toolkit's change-await.
+  final bool verifyTaps;
+
+  /// How long a tap may take to show its effect, before the tier calls it
+  /// a change that did not happen.
+  static const Map<String, Object?> _awaitChange = {
+    'timeoutMs': 1600,
+    'settleMs': 200,
+  };
 
   bool _closed = false;
   int _revision = 0;
@@ -40,6 +57,23 @@ final class FlutterVmDriver implements AutomationDriver {
     a11yTree: true,
     inputSynthesis: true,
   );
+
+  /// Turns the toolkit's own change verdict into a refusal.
+  ///
+  /// The extension answers `settled: false` when the tree did not move
+  /// after the dispatch — the tier must not call that success.
+  static void _requireSettled(Map<String, dynamic> raw, String what) {
+    if (raw['settled'] == false) {
+      final observed = raw['observedAfterMs'] ?? '?';
+      throw ProtocolException(
+        '$what was dispatched but the widget tree did not change '
+        '($observed ms observed): the receipt proves dispatch, not a hit. '
+        'The target may be scrolled out of view or covered — observe, then '
+        'retry (or construct the driver with verifyTaps: false when a tap '
+        'legitimately changes nothing).',
+      );
+    }
+  }
 
   @override
   Future<Snapshot> snapshot() async {
@@ -74,10 +108,33 @@ final class FlutterVmDriver implements AutomationDriver {
     switch (action) {
       case NavigateAction(:final url):
         await _navigate(url);
+      case InvokeAction(:final name, :final args):
+        // The app's own agent surface (ADR-0017): the zero-focus tier. A
+        // tool call crosses the VM-service socket, so it works while the
+        // window is invisible or the app is not frontmost — measured
+        // 2026-11-26 on Last Answer's `shell_open_tab`.
+        final raw = _unwrap(
+          await _call(
+            ToolkitWire.agentInvoke,
+            args: {'name': name, 'json': jsonEncode(args)},
+          ),
+        );
+        if (raw['success'] == false) {
+          throw ProtocolException(
+            'the app refused "$name": ${raw['error']} — '
+            'ask ${ToolkitWire.agentCatalog} what it registers',
+          );
+        }
       case ClickAction(:final css, :final role, :final name):
         final ref = await _resolveRef(css: css, role: role, name: name);
         final raw = _unwrap(
-          await _call(ToolkitWire.tapWidget, args: {'ref': ref}),
+          await _call(
+            ToolkitWire.tapWidget,
+            args: {
+              'ref': ref,
+              if (verifyTaps) 'awaitChange': _awaitChange,
+            },
+          ),
         );
         if (raw['success'] == false) {
           throw ProtocolException(
@@ -85,6 +142,7 @@ final class FlutterVmDriver implements AutomationDriver {
             '${raw['hint'] ?? raw['message'] ?? 'no hint'}',
           );
         }
+        _requireSettled(raw, 'tap at ref "$ref"');
       case TypeAction(:final text, :final css, :final submit):
         if (css == null) {
           throw const DriverUnsupportedException(
@@ -95,7 +153,14 @@ final class FlutterVmDriver implements AutomationDriver {
         }
         final ref = await _resolveRef(css: css);
         final raw = _unwrap(
-          await _call(ToolkitWire.enterText, args: {'ref': ref, 'text': text}),
+          await _call(
+            ToolkitWire.enterText,
+            args: {
+              'ref': ref,
+              'text': text,
+              if (verifyTaps) 'awaitChange': _awaitChange,
+            },
+          ),
         );
         if (raw['success'] == false) {
           throw ProtocolException(
@@ -103,6 +168,7 @@ final class FlutterVmDriver implements AutomationDriver {
             '${raw['hint'] ?? raw['message'] ?? 'no hint'}',
           );
         }
+        _requireSettled(raw, 'text entry at ref "$ref"');
         if (submit) await _pressKey('Enter');
       case KeyPressAction(:final key):
         await _pressKey(key);

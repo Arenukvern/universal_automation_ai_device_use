@@ -245,7 +245,12 @@ class MacosDriver
   /// (locator press/setValue/element actions) never reach this gate.
   Future<void> ensureForeground(AutomationAction action) async {
     final app = await frontmost();
-    final observed = _observedPid;
+    // The anchored target is the ONLY acceptable frontmost pid: adopting
+    // whatever happens to be frontmost when no observation has landed yet
+    // made the contract theatre — an anchored session's first global act
+    // posted into an unrelated app and returned ok (measured 2026-11-26:
+    // a click meant for `last_answer` while Telegram held focus).
+    final observed = _observedPid ?? targetPid;
     if (observed == null) {
       _observedPid = app.pid;
       return;
@@ -1105,6 +1110,21 @@ class MacosDriver
       throw ProtocolException(
         'window #$windowId belongs to pid ${window.pid}, expected $targetPid',
         code: 6,
+      );
+    }
+    // A window that is not on the current Space renders (captures work) but
+    // receives nothing: the events are posted and the app never hit-tests
+    // them. Measured 2026-11-26 — six window-local clicks, `ok` each time,
+    // zero pixel change. Refuse-not-degrade: name the precondition and the
+    // two routes out instead of reporting a click that cannot have landed.
+    if (window.onScreen == false) {
+      throw ProtocolException(
+        'window #$windowId (pid ${window.pid}) is off screen — another '
+        'Space, minimized or hidden — so a window-local click cannot land. '
+        'Bring the app to this Space, or drive it without pixels: an app '
+        'tool over the VM service (`invoke`), or an AX action on a semantic '
+        'target.',
+        code: 7,
       );
     }
     final (screenX, screenY) = _screenPointForWindowLocal(window, x, y);

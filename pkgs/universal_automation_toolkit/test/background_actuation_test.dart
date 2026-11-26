@@ -228,10 +228,19 @@ final class FakeAxDriverBridge implements AxDriverBridge {
   BridgeBytesResult screenshotWindowPng({
     required int windowId,
     int maxPx = 0,
-  }) => (code: 0, bytes: Uint8List.fromList([1]));
+  }) {
+    capturedWindowIds.add(windowId);
+    return (code: 0, bytes: Uint8List.fromList([1]));
+  }
+
+  /// Scripted window list (ADR 0064 anchored capture).
+  BridgeJsonResult windowsResult = (code: 0, json: '[]');
+
+  /// Every windowId the capture path actually asked for.
+  final capturedWindowIds = <int>[];
 
   @override
-  BridgeJsonResult windowsJson({int pid = 0}) => (code: 0, json: '[]');
+  BridgeJsonResult windowsJson({int pid = 0}) => windowsResult;
 }
 
 const _appJson =
@@ -252,6 +261,13 @@ const _safariJson =
     '{"pid":1234,"bundleId":"com.apple.Safari","name":"Safari",'
     '"active":true,"hidden":false}';
 
+/// Two windows of the anchored pid: a small palette AND the main editor.
+/// The capture must pick the editor, never "whatever window came first".
+const _windowsJson =
+    '[{"windowId":501,"pid":42,"name":"Colour panel",'
+    '"bounds":{"left":10,"top":10,"width":120,"height":80}},'
+    '{"windowId":502,"pid":42,"name":"Notes",'
+    '"bounds":{"left":0,"top":0,"width":1200,"height":800}}]';
 const _finderJson =
     '{"pid":42,"bundleId":"com.apple.finder","name":"Finder",'
     '"active":false,"hidden":false}';
@@ -358,6 +374,118 @@ void main() {
       expect(driver, isA<BehavioralMacosDriver>());
       expect((driver as MacosDriver).targetPid, 4242,
           reason: 'observations route to the anchored pid, not focus');
+    });
+  });
+
+  group('anchored capture (measured 2026-11-25)', () {
+    ToolkitMcpServer serverWith(FakeAxDriverBridge bridge) => ToolkitMcpServer(
+      defaultTransport: AutomationTransport.osAccessibility,
+      factories: {
+        AutomationTransport.osAccessibility: (binding, endpoint, timeout) =>
+            Future<ResolvedSession>.value(
+              _StubSession(
+                binding,
+                driver: BehavioralMacosDriver(
+                  bridge: bridge,
+                  targetPid: 42,
+                ),
+              ),
+            ),
+      },
+    );
+
+    test('an app anchor captures THAT app window and hands back its '
+        'windowId + the click recipe', () async {
+      final bridge = FakeAxDriverBridge()
+        ..windowsResult = (code: 0, json: _windowsJson);
+      final server = serverWith(bridge);
+      final shot = await call(server, 20, 'tools/call', {
+        'name': 'automation_screenshot',
+        'arguments': {'path': '/tmp/ua-anchored-window.png', 'app': {'pid': 42}},
+      });
+      final payload = payloadOf(shot);
+      expect(payload['ok'], true, reason: '$payload');
+      // The main window (largest area), never the first row.
+      expect(payload['surface'], 'window');
+      expect(payload['windowId'], 502);
+      expect(payload['window'], 'Notes');
+      expect(bridge.capturedWindowIds.single, 502);
+      // The window-local click recipe travels with the picture: this is
+      // what makes background actuation possible at all.
+      expect(payload['clickWith'], {
+        'action': 'clickAt',
+        'windowId': 502,
+        'pixelInjection': true,
+      });
+    });
+
+    test('an anchored app with no window refuses and names listWindows — '
+        'never a display frame passed off as the app', () async {
+      final bridge = FakeAxDriverBridge();
+      final server = serverWith(bridge);
+      final shot = await call(server, 21, 'tools/call', {
+        'name': 'automation_screenshot',
+        'arguments': {'path': '/tmp/ua-anchored-none.png', 'app': {'pid': 42}},
+      });
+      expect((shot!['result'] as Map<String, Object?>)['isError'], true);
+      expect(errorTextOf(shot), contains('listWindows'));
+      expect(
+        bridge.capturedWindowIds,
+        isEmpty,
+        reason: 'nothing was captured, so nothing can be mislabelled',
+      );
+    });
+  });
+
+  group('expectChange (measured 2026-11-26)', () {
+    ToolkitMcpServer serverOver(_ChangeOnTapDriver driver) => ToolkitMcpServer(
+      defaultTransport: AutomationTransport.osAccessibility,
+      factories: {
+        AutomationTransport.osAccessibility: (binding, endpoint, timeout) =>
+            Future<ResolvedSession>.value(
+              _StubSession(binding, driver: driver),
+            ),
+      },
+    );
+
+    test('a dispatched action that changed nothing reports noChange, '
+        'not ok', () async {
+      final driver = _ChangeOnTapDriver();
+      final server = serverOver(driver);
+      final tapped = await call(server, 30, 'tools/call', {
+        'name': 'automation_act',
+        'arguments': {
+          'action': 'click',
+          'name': 'Boards',
+          'app': {'pid': 42},
+          'expectChange': true,
+          'settleMs': 0,
+        },
+      });
+      final payload = payloadOf(tapped);
+      expect(payload['ok'], false, reason: '$payload');
+      expect(payload['expectChange'], true);
+      expect(payload['reason'], 'noChange');
+      expect(payload['message'], contains('dispatch'));
+    });
+
+    test('an action that moved the tree keeps the plain ok', () async {
+      final driver = _ChangeOnTapDriver();
+      final server = serverOver(driver);
+      final typed = await call(server, 31, 'tools/call', {
+        'name': 'automation_act',
+        'arguments': {
+          'action': 'type',
+          'text': 'hello',
+          'css': '#field',
+          'app': {'pid': 42},
+          'expectChange': true,
+          'settleMs': 0,
+        },
+      });
+      final payload = payloadOf(typed);
+      expect(payload['ok'], true, reason: '$payload');
+      expect(payload['reason'], isNull);
     });
   });
 
@@ -665,6 +793,36 @@ final class _StubSession implements ResolvedSession {
 
   @override
   Future<void> detach() async {}
+}
+
+/// A driver whose tree changes only when the action actually lands — the
+/// seam the `expectChange` verdict is measured against.
+final class _ChangeOnTapDriver implements AutomationDriver {
+  bool tapped = false;
+
+  @override
+  DriverCapabilities get capabilities => const DriverCapabilities();
+
+  @override
+  Future<Snapshot> snapshot() async => Snapshot(
+    roots: [
+      AxNode(role: 'application', name: tapped ? 'after-tap' : 'before-tap'),
+    ],
+    capturedAt: DateTime.now().toUtc(),
+    revision: tapped ? 2 : 1,
+  );
+
+  @override
+  Future<void> perform(AutomationAction action) async {
+    // A tap that lands on nothing: dispatch happened, nothing changed.
+    if (action is! ClickAction) tapped = true;
+  }
+
+  @override
+  Future<Uint8List> screenshot() async => Uint8List(0);
+
+  @override
+  Future<void> close() async {}
 }
 
 final class _NullDriver implements AutomationDriver {
