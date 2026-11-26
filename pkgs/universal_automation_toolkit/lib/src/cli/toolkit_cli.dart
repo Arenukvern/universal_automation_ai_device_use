@@ -848,7 +848,17 @@ Future<int> _dispatch(List<String> arguments) async {
         final profileName = command['profile'] as String?;
         if (profileName == null) {
           await session.driver.perform(action);
-          output({'ok': true, ...await statePayload()});
+          // An `invoke` answers: carry the app's result rather than only the
+          // fact that a call was dispatched (the CLI lane, same law as MCP).
+          Map<String, Object?>? invoked;
+          if (action is InvokeAction && session.driver is ToolResultSource) {
+            invoked = (session.driver as ToolResultSource).lastToolResult;
+          }
+          output({
+            'ok': true,
+            ...await statePayload(),
+            if (invoked != null && invoked.isNotEmpty) 'result': invoked,
+          });
           return exitOk;
         }
         final behavioral = session.asBehavioral();

@@ -53,7 +53,11 @@ PermissionKind consentKindFor(AutomationAction action) =>
 /// the driver's own typed exception surfaces untouched — the policy
 /// said yes, the operating system is the authority that matters.
 final class ConsentGatedDriver
-    implements AutomationDriver, ExpressionEvaluator, ConsoleLogReader {
+    implements
+        AutomationDriver,
+        ExpressionEvaluator,
+        ConsoleLogReader,
+        ToolResultSource {
   /// Wraps [inner]. [requestOrigin] attributes the requests (tool name,
   /// composition root); [subject] names the automation target when the
   /// composition knows it (an anchored app, an endpoint).
@@ -77,6 +81,15 @@ final class ConsentGatedDriver
   @override
   DriverCapabilities get capabilities => _inner.capabilities;
 
+  /// Forwards the action's answer when the wrapped driver can give one —
+  /// a gate must not make a tier write-only. `null` when the inner driver
+  /// has no result face (or the action carried none), which reads exactly
+  /// like "no result" to the caller.
+  @override
+  Map<String, Object?>? get lastToolResult =>
+      _inner is ToolResultSource
+      ? (_inner as ToolResultSource).lastToolResult
+      : null;
   @override
   Future<Snapshot> snapshot() async {
     await _authorize(

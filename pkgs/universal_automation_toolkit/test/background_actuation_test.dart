@@ -489,6 +489,61 @@ void main() {
     });
   });
 
+  group('invoke answers (measured 2026-11-26)', () {
+    test('the app\'s result rides back on the receipt', () async {
+      final driver = _AnsweringDriver();
+      final server = ToolkitMcpServer(
+        defaultTransport: AutomationTransport.osAccessibility,
+        factories: {
+          AutomationTransport.osAccessibility: (binding, endpoint, timeout) =>
+              Future<ResolvedSession>.value(
+                _StubSession(binding, driver: driver),
+              ),
+        },
+      );
+      final invoked = await call(server, 40, 'tools/call', {
+        'name': 'automation_act',
+        'arguments': {
+          'action': 'invoke',
+          'name': 'shell_state',
+          'args': {'id': 'boards'},
+          'app': {'pid': 42},
+        },
+      });
+      final payload = payloadOf(invoked);
+      expect(payload['ok'], true, reason: '$payload');
+      // The answer, not just "it was dispatched": without this an invoked
+      // app tool is write-only and a caller can never read what it said.
+      expect(payload['result'], {
+        'ok': true,
+        'activeTab': 'boards',
+      });
+    });
+
+    test('a driver with no answer face adds nothing', () async {
+      final server = ToolkitMcpServer(
+        defaultTransport: AutomationTransport.osAccessibility,
+        factories: {
+          AutomationTransport.osAccessibility: (binding, endpoint, timeout) =>
+              Future<ResolvedSession>.value(
+                _StubSession(binding, driver: _NullDriver()),
+              ),
+        },
+      );
+      final invoked = await call(server, 41, 'tools/call', {
+        'name': 'automation_act',
+        'arguments': {
+          'action': 'invoke',
+          'name': 'shell_state',
+          'app': {'pid': 42},
+        },
+      });
+      final payload = payloadOf(invoked);
+      expect(payload['ok'], true);
+      expect(payload.containsKey('result'), isFalse);
+    });
+  });
+
   group('MCP surface (ADR 0064)', () {
     test('app anchor routes observation to the anchored pid', () async {
       final bridge = FakeAxDriverBridge();
@@ -816,6 +871,40 @@ final class _ChangeOnTapDriver implements AutomationDriver {
   Future<void> perform(AutomationAction action) async {
     // A tap that lands on nothing: dispatch happened, nothing changed.
     if (action is! ClickAction) tapped = true;
+  }
+
+  @override
+  Future<Uint8List> screenshot() async => Uint8List(0);
+
+  @override
+  Future<void> close() async {}
+}
+
+/// A driver whose action answers — the `ToolResultSource` seam, exercised
+/// through the MCP surface (a real VM driver is covered in
+/// flutter_vm_driver_test).
+final class _AnsweringDriver implements AutomationDriver, ToolResultSource {
+  Map<String, Object?>? _result;
+
+  @override
+  Map<String, Object?>? get lastToolResult => _result;
+
+  @override
+  DriverCapabilities get capabilities => const DriverCapabilities();
+
+  @override
+  Future<Snapshot> snapshot() async => Snapshot(
+    roots: const [AxNode(role: 'application', name: 'stub')],
+    capturedAt: DateTime.now().toUtc(),
+    revision: 1,
+  );
+
+  @override
+  Future<void> perform(AutomationAction action) async {
+    _result = switch (action) {
+      InvokeAction() => const {'ok': true, 'activeTab': 'boards'},
+      _ => null,
+    };
   }
 
   @override

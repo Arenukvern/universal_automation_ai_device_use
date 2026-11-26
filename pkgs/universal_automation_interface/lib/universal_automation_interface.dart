@@ -35,6 +35,7 @@ export 'src/behavior/timing.dart';
 export 'src/capture_options.dart';
 export 'src/console_log.dart';
 export 'src/driver.dart';
+export 'src/tool_result_source.dart';
 export 'src/driver_capabilities.dart';
 export 'src/expression_evaluator.dart';
 export 'src/keyboard_modifiers.dart';

@@ -125,6 +125,62 @@ void main() {
     );
   });
 
+  test('an invoked tool\'s answer rides back on the driver', () async {
+    final canned = _Canned()
+      ..override = (name, args) => name == ToolkitWire.agentInvoke
+          ? const {
+              'data': {
+                'ok': true,
+                'activeTab': 'boards',
+                'groups': ['dm', 'views'],
+                'type': '_extensionType',
+                'method': 'ext.mcp.toolkit.agent_invoke',
+              },
+            }
+          : null;
+    final d = await driver(canned);
+    await d.perform(
+      const InvokeAction('shell_state', args: {'id': 'boards'}),
+    );
+    // The app's answer, without the VM-service envelope keys.
+    expect(d.lastToolResult, {
+      'ok': true,
+      'activeTab': 'boards',
+      'groups': ['dm', 'views'],
+    });
+    expect(
+      d.lastToolResult,
+      isNot(contains('type')),
+      reason: 'transport keys are not the answer',
+    );
+  });
+
+  test('the answer is cleared by the next action, never stale', () async {
+    final canned = _Canned()
+      ..override = (name, args) => name == ToolkitWire.agentInvoke
+          ? const {'data': {'ok': true, 'activeTab': 'boards'}}
+          : null;
+    final d = await driver(canned);
+    await d.perform(const InvokeAction('shell_state'));
+    expect(d.lastToolResult, isNotNull);
+    // A click carries no answer, and must not inherit the invoke's.
+    await d.perform(const ClickAction(css: 's_2'));
+    expect(d.lastToolResult, isNull);
+  });
+
+  test('an invoked tool the app refuses throws, and leaves no answer', () async {
+    final canned = _Canned()
+      ..override = (name, args) => name == ToolkitWire.agentInvoke
+          ? const {'data': {'success': false, 'error': 'unknown registry action: nope'}}
+          : null;
+    final d = await driver(canned);
+    await expectLater(
+      d.perform(const InvokeAction('nope')),
+      throwsA(isA<ProtocolException>()),
+    );
+    expect(d.lastToolResult, isNull);
+  });
+
   test('type enters text by ref; submit presses Enter', () async {
     final canned = _Canned();
     final d = await driver(canned);

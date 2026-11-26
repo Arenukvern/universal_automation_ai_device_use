@@ -21,7 +21,7 @@ import 'flutter_vm_client.dart';
 ///
 /// Every act resolves its locator against a fresh snapshot: refs are only
 /// meaningful per snapshot, so acts observe first.
-final class FlutterVmDriver implements AutomationDriver {
+final class FlutterVmDriver implements AutomationDriver, ToolResultSource {
   /// Drives the app behind [client].
   FlutterVmDriver(FlutterVmClient client) : this.custom(client.callExtension);
 
@@ -39,6 +39,12 @@ final class FlutterVmDriver implements AutomationDriver {
 
   /// Whether tap/text entries carry the toolkit's change-await.
   final bool verifyTaps;
+
+  /// The current action's answer, when it had one (see [ToolResultSource]).
+  Map<String, Object?>? _lastToolResult;
+
+  @override
+  Map<String, Object?>? get lastToolResult => _lastToolResult;
 
   /// How long a tap may take to show its effect, before the tier calls it
   /// a change that did not happen.
@@ -105,6 +111,10 @@ final class FlutterVmDriver implements AutomationDriver {
   @override
   Future<void> perform(AutomationAction action) async {
     _ensureOpen();
+    // Every action starts without an answer: a result is only ever the
+    // CURRENT action's, never the previous one's (the whole reason the
+    // getter is safe to read after an act).
+    _lastToolResult = null;
     switch (action) {
       case NavigateAction(:final url):
         await _navigate(url);
@@ -125,6 +135,13 @@ final class FlutterVmDriver implements AutomationDriver {
             'ask ${ToolkitWire.agentCatalog} what it registers',
           );
         }
+        // The app's answer, minus the VM-service envelope: `type` and
+        // `method` describe the transport, not what the tool said.
+        _lastToolResult = {
+          for (final entry in raw.entries)
+            if (entry.key != 'type' && entry.key != 'method')
+              entry.key: entry.value,
+        };
       case ClickAction(:final css, :final role, :final name):
         final ref = await _resolveRef(css: css, role: role, name: name);
         final raw = _unwrap(

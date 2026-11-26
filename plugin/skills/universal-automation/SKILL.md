@@ -144,6 +144,26 @@ the toolkit's own `awaitChange` with every tap and text entry and refuses with
 `settled: false`. Construct the driver with `verifyTaps: false` only for an app
 whose taps legitimately change no semantics.
 
+**The answer rides back (added 2026-11-26).** `perform` returns `void`, so an
+invoked tool used to be write-only — you could verify that something happened
+but never read what the app said. A driver that can answer implements
+`ToolResultSource`; both surfaces carry it as `result`:
+
+```
+universal-automation act --vm <uri> --invoke shell_state
+{"ok":true,"result":{"ok":true,"activeTab":"boards","groups":[...]}}
+```
+
+The VM-service envelope keys (`type`, `method`) are stripped — they describe the
+transport, not the answer. The result is cleared before every action, so it can
+never be a stale answer from a previous one.
+
+ `FlutterVmDriver` now sends
+the toolkit's own `awaitChange` with every tap and text entry and refuses with
+"was dispatched but the widget tree did not change" when the app reports
+`settled: false`. Construct the driver with `verifyTaps: false` only for an app
+whose taps legitimately change no semantics.
+
 **A window that is off screen cannot be clicked (refused, not absorbed).**
 `clickAt` with a `windowId` now refuses with the window's state — another
 Space, minimized or hidden — and names the two ways out (bring the app to this

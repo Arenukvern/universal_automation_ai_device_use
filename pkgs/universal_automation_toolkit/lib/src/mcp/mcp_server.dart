@@ -942,6 +942,17 @@ final class ToolkitMcpServer {
       payload = {'ok': true, 'action': action, 'behavior': outcome.toJson()};
     }
     payload = _withConsoleTail(payload, action, session.driver);
+    // An `invoke` exists to answer: hand the app's result to the caller
+    // instead of reporting only that a call was dispatched.
+    if (action == 'invoke') {
+      final driver = session.driver;
+      if (driver case final ToolResultSource source) {
+        final result = source.lastToolResult;
+        if (result != null && result.isNotEmpty) {
+          payload = {...payload, 'result': result};
+        }
+      }
+    }
     if (changeBaseline != null) {
       // Settle first: an action that starts a rebuild or a short animation
       // must not read as "nothing happened" merely because the frame was
