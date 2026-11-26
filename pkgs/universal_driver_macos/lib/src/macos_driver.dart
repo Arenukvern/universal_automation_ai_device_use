@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:universal_automation_interface/universal_automation_interface.dart';
 
+import 'activation_receipt.dart';
 import 'driver_bridge.dart';
 import 'macos_app.dart';
 import 'observation_diagnosis.dart';
@@ -366,8 +367,13 @@ class MacosDriver
     return MacosApp.fromJson(decoded);
   }
 
-  /// Brings the application with [pid] to the front.
-  @override
+  /// The last successful activation, so a receipt can say how long the
+  /// focus steal took instead of only that it happened.
+  ActivationReceipt? _lastActivation;
+
+  /// The measured cost of the most recent activation, when it succeeded.
+  ActivationReceipt? get lastActivation => _lastActivation;
+
   /// Makes [pid] frontmost, and refuses unless it actually is.
   ///
   /// `activateApp` returning 0 means the REQUEST was posted, not that the
@@ -376,7 +382,9 @@ class MacosDriver
   /// into an app that never took focus. Measured 2026-11-26: three
   /// activations reported success while `list_apps` still named another app
   /// as active. Activation is asynchronous, so the check waits a bounded
-  /// window for the frontmost pid to become [pid].
+  /// window for the frontmost pid to become [pid] — and a Space switch is
+  /// slower than a plain raise, so the window is generous.
+  @override
   Future<void> activate(int pid) async {
     _ensureOpen();
     final code = bridge.activateApp(pid);
@@ -386,23 +394,55 @@ class MacosDriver
     if (code != 0) {
       throw ProtocolException('activate failed', code: code);
     }
-    const step = Duration(milliseconds: 60);
-    const budget = Duration(milliseconds: 1500);
-    final deadline = DateTime.now().add(budget);
+    // A Space switch is not instant: activating an app whose window lives on
+    // another Space animates the switch, and the first activation of a
+    // freshly launched app can take longer still. 1.5s measured as a FALSE
+    // REFUSAL on 2026-11-26 — the app did come forward, after the deadline.
+    const step = Duration(milliseconds: 50);
+    const budget = Duration(milliseconds: 6000);
+    final stopwatch = Stopwatch()..start();
     int? frontmostPid;
     do {
       frontmostPid = (await frontmost()).pid;
-      if (frontmostPid == pid) return;
+      if (frontmostPid == pid) {
+        _lastActivation = ActivationReceipt(
+          pid: pid,
+          afterMs: stopwatch.elapsedMilliseconds,
+        );
+        return;
+      }
       await Future<void>.delayed(step);
-    } while (DateTime.now().isBefore(deadline));
+    } while (stopwatch.elapsed < budget);
+    _lastActivation = null;
+    // Name what was actually observed, and the precondition that matters
+    // for the retry: a click needs a window on the CURRENT Space. An app
+    // launched outside the user's GUI session (a shell, not launchd) can
+    // raise its window without ever becoming key — measured 2026-11-26.
+    var onScreen = 0;
+    try {
+      onScreen = (await windows(pid: pid, onScreenOnly: false))
+          .where((window) => window.onScreen != false)
+          .length;
+    } on Object {
+      // Window facts are enrichment, never the reason to refuse.
+    }
     throw ProtocolException(
       'pid $pid did not become frontmost within '
-      '${budget.inMilliseconds}ms (frontmost: $frontmostPid) — macOS '
-      'declined the activation, so the action was NOT dispatched',
+      '${budget.inMilliseconds}ms (last observed frontmost: $frontmostPid) — '
+      'the action was NOT dispatched',
       code: 8,
       details: {
-        'focusContract': 'activationFailed',
+        'focusContract': 'activationUnconfirmed',
         'frontmostPid': frontmostPid,
+        'onScreenWindows': onScreen,
+        'remedy': onScreen == 0
+            ? 'the app has no window on the current Space. If it was '
+                'launched from a shell rather than launchd it cannot take '
+                'key focus at all — relaunch it with `open -a <bundle>` '
+                'and retry, or drive it without pixels (an app tool over '
+                'the VM service).'
+            : 'another application is holding focus (the user may be '
+                'typing). Retry, or drive it without pixels.',
       },
     );
   }

@@ -1089,13 +1089,23 @@ final class ToolkitMcpServer {
           'focus contract: activation failed — ${failure.message}',
           details: {
             'kind': 'protocol',
-            'focusContract': 'activationFailed',
+            'focusContract': 'activationUnconfirmed',
             ...failure.details,
           },
         );
       }
       await driver.perform(automationAction);
-      return {'ok': true, 'focusContract': 'activated'};
+      // The cost stays visible: a focus steal is the one action here whose
+      // price is the user's attention, so the receipt says what it took.
+      final activation = switch (driver) {
+        final MacosDriver macos => macos.lastActivation,
+        _ => null,
+      };
+      return {
+        'ok': true,
+        'focusContract': 'activated',
+        if (activation != null) 'activatedAfterMs': activation.afterMs,
+      };
     }
   }
 

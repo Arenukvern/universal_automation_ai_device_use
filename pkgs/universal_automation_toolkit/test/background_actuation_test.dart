@@ -42,6 +42,17 @@ final class FakeAxDriverBridge implements AxDriverBridge {
   /// frontmost — macOS declined (another app fullscreen, another Space).
   bool declineActivation = false;
 
+  /// How many `frontmost` reads still answer with the OLD app after an
+  /// activation — a Space switch is not instant, and the first activation of
+  /// a freshly launched app is slower still. The rung must wait for the
+  /// switch rather than refuse a steal that is happening (measured
+  /// 2026-11-26: a 1.5s budget refused a switch that did land).
+  int activationLagPolls = 0;
+
+  BridgeJsonResult? _frontmostAfterLag;
+
+  int _lagSeen = 0;
+
   final calls = <String>[];
   final pressed = <int>[];
   final setValues = <(int, String)>[];
@@ -88,6 +99,14 @@ final class FakeAxDriverBridge implements AxDriverBridge {
   @override
   BridgeJsonResult frontmostJson() {
     calls.add('frontmost');
+    final after = _frontmostAfterLag;
+    if (after != null) {
+      if (_lagSeen < activationLagPolls) {
+        _lagSeen++;
+        return frontmostResult;
+      }
+      return after;
+    }
     return frontmostResult;
   }
 
@@ -99,7 +118,9 @@ final class FakeAxDriverBridge implements AxDriverBridge {
     // would — unless macOS declines it (`declineActivation`), which is the
     // measured case: the request posted, the app never came forward.
     if (!declineActivation) {
-      frontmostResult = (code: 0, json: _finderJson);
+      // The switch lands after a lag, as a real Space switch does.
+      _frontmostAfterLag = (code: 0, json: _finderJson);
+      if (activationLagPolls == 0) frontmostResult = _frontmostAfterLag!;
     }
     return activateResult;
   }
@@ -587,7 +608,16 @@ void main() {
         true,
         reason: 'a refused activation is a refusal, not an ok',
       );
-      expect(errorTextOf(refused), contains('activation failed'));
+      expect(errorTextOf(refused), contains('did not become frontmost'));
+      // The refusal names the precondition that matters for a retry: a click
+      // needs a window on the current Space, and 0 means "cannot land here".
+      final details = (refused!['result'] as Map<String, Object?>)['content']
+          as List<Object?>;
+      expect(
+        details.toString(),
+        contains('onScreenWindows'),
+        reason: 'the receipt must say what was observed, not just refuse',
+      );
       expect(
         bridge.pressed,
         isEmpty,
@@ -599,6 +629,30 @@ void main() {
         isEmpty,
         reason: 'same for semantic writes',
       );
+    });
+    test('a slow Space switch still counts as activated, with its cost named',
+        () async {
+      // The measured false refusal: activation landed, but after a 1.5s
+      // budget had already refused it. Waiting for the switch is correct;
+      // refusing a steal that is happening is not honesty, it is a lie in
+      // the other direction.
+      final bridge = FakeAxDriverBridge()..activationLagPolls = 12;
+      final server = serverWith(bridge);
+      final activated = await call(server, 51, 'tools/call', {
+        'name': 'automation_act',
+        'arguments': {
+          'action': 'clickAt',
+          'x': 10,
+          'y': 20,
+          'app': {'pid': 42},
+          'foreground': true,
+        },
+      });
+      final payload = payloadOf(activated);
+      expect(payload['ok'], true, reason: '$payload');
+      expect(payload['focusContract'], 'activated');
+      expect(payload['activatedAfterMs'], isA<int>());
+      expect(bridge.lastActivatedPid, 42);
     });
   });
 

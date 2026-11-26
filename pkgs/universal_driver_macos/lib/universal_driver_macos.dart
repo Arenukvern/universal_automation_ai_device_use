@@ -39,6 +39,7 @@ export 'package:universal_automation_interface/universal_automation_interface.da
         Snapshot;
 
 export 'src/accessibility_activation.dart';
+export 'src/activation_receipt.dart';
 export 'src/driver_bridge.dart';
 export 'src/macos_app.dart';
 export 'src/macos_behavior.dart';
