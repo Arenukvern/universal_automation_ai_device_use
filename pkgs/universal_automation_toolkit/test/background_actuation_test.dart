@@ -13,20 +13,20 @@ Future<Map<String, Object?>?> call(
   int id,
   String method, [
   Object? params,
-]) =>
-    server.handle({
-      'jsonrpc': '2.0',
-      'id': id,
-      'method': method,
-      if (params != null) 'params': params,
-    });
+]) => server.handle({
+  'jsonrpc': '2.0',
+  'id': id,
+  'method': method,
+  if (params != null) 'params': params,
+});
 
 /// Decodes the text content payload of a tools/call result.
 Map<String, Object?> payloadOf(Map<String, Object?>? response) => jsonDecode(
-      (((response!['result'] as Map<String, Object?>)['content']
-              as List<Object?>)
-          .single as Map<String, Object?>)['text'] as String,
-    ) as Map<String, Object?>;
+  (((response!['result'] as Map<String, Object?>)['content'] as List<Object?>)
+              .single
+          as Map<String, Object?>)['text']
+      as String,
+) as Map<String, Object?>;
 
 /// Records every bridge call and replays scripted observations — the
 /// macOS-driver test's FakeBridge pattern, trimmed to what the anchor
@@ -139,11 +139,14 @@ final class FakeAxDriverBridge implements AxDriverBridge {
   @override
   int terminateApp(int pid) => 0;
 
+  /// The system-wide hit-test answer; code 4 (no element) by default.
+  BridgeJsonResult hitTestResult = (code: 4, json: '');
+
   @override
   BridgeJsonResult elementAtPositionJson({
     required double x,
     required double y,
-  }) => (code: 4, json: '');
+  }) => hitTestResult;
 
   @override
   int press(int handle) {
@@ -303,9 +306,10 @@ const _finderJson =
 /// The plain text content of an isError tool result (not JSON) — the
 /// prose block; structured details ride as a second block (ADR 0003).
 String errorTextOf(Map<String, Object?>? response) =>
-    (((response!['result'] as Map<String, Object?>)['content']
-                as List<Object?>)
-            .first as Map<String, Object?>)['text'] as String;
+    (((response!['result'] as Map<String, Object?>)['content'] as List<Object?>)
+                .first
+            as Map<String, Object?>)['text']
+        as String;
 
 void main() {
   group('SessionRegistry.attachApp (ADR 0064 anchoring)', () {
@@ -320,10 +324,7 @@ void main() {
           },
         },
       );
-      await registry.attachApp(
-        AutomationTransport.osAccessibility,
-        pid: 4242,
-      );
+      await registry.attachApp(AutomationTransport.osAccessibility, pid: 4242);
       await registry.attachApp(
         AutomationTransport.osAccessibility,
         bundleId: 'com.apple.finder',
@@ -332,10 +333,11 @@ void main() {
         AutomationTransport.osAccessibility,
         name: 'Finder',
       );
-      expect(
-        endpoints.map((uri) => '$uri').toList(),
-        ['ax://pid/4242', 'ax://bundle/com.apple.finder', 'ax://name/Finder'],
-      );
+      expect(endpoints.map((uri) => '$uri').toList(), [
+        'ax://pid/4242',
+        'ax://bundle/com.apple.finder',
+        'ax://name/Finder',
+      ]);
     });
 
     test('no anchor falls back to the focused sentinel', () async {
@@ -356,10 +358,7 @@ void main() {
     test('non-OS transports refuse the anchor vocabulary loudly', () {
       final registry = SessionRegistry(bindings: const {});
       expect(
-        () => registry.attachApp(
-          AutomationTransport.cdp,
-          pid: 4242,
-        ),
+        () => registry.attachApp(AutomationTransport.cdp, pid: 4242),
         throwsA(isA<DriverUnsupportedException>()),
       );
     });
@@ -400,8 +399,11 @@ void main() {
       final driver = session.driver;
       expect(driver, isA<MacosDriver>());
       expect(driver, isA<BehavioralMacosDriver>());
-      expect((driver as MacosDriver).targetPid, 4242,
-          reason: 'observations route to the anchored pid, not focus');
+      expect(
+        (driver as MacosDriver).targetPid,
+        4242,
+        reason: 'observations route to the anchored pid, not focus',
+      );
     });
   });
 
@@ -413,10 +415,7 @@ void main() {
             Future<ResolvedSession>.value(
               _StubSession(
                 binding,
-                driver: BehavioralMacosDriver(
-                  bridge: bridge,
-                  targetPid: 42,
-                ),
+                driver: BehavioralMacosDriver(bridge: bridge, targetPid: 42),
               ),
             ),
       },
@@ -429,7 +428,10 @@ void main() {
       final server = serverWith(bridge);
       final shot = await call(server, 20, 'tools/call', {
         'name': 'automation_screenshot',
-        'arguments': {'path': '/tmp/ua-anchored-window.png', 'app': {'pid': 42}},
+        'arguments': {
+          'path': '/tmp/ua-anchored-window.png',
+          'app': {'pid': 42},
+        },
       });
       final payload = payloadOf(shot);
       expect(payload['ok'], true, reason: '$payload');
@@ -453,7 +455,10 @@ void main() {
       final server = serverWith(bridge);
       final shot = await call(server, 21, 'tools/call', {
         'name': 'automation_screenshot',
-        'arguments': {'path': '/tmp/ua-anchored-none.png', 'app': {'pid': 42}},
+        'arguments': {
+          'path': '/tmp/ua-anchored-none.png',
+          'app': {'pid': 42},
+        },
       });
       expect((shot!['result'] as Map<String, Object?>)['isError'], true);
       expect(errorTextOf(shot), contains('listWindows'));
@@ -462,6 +467,47 @@ void main() {
         isEmpty,
         reason: 'nothing was captured, so nothing can be mislabelled',
       );
+    });
+
+    test('a clickAt receipt names its focus cost — the two window-local '
+        'paths are not equivalent', () async {
+      final bridge = FakeAxDriverBridge()
+        ..windowsResult = (code: 0, json: _windowsJson);
+      final server = serverWith(bridge);
+      // Pixels: real events, the background guarantee is gone.
+      final pixels = await call(server, 22, 'tools/call', {
+        'name': 'automation_act',
+        'arguments': {
+          'action': 'clickAt',
+          'windowId': 502,
+          'x': 10,
+          'y': 20,
+          'pixelInjection': true,
+          'app': {'pid': 42},
+        },
+      });
+      expect(payloadOf(pixels)['focusCost'], 'stealsFocus');
+      // No pixelInjection: the AX hit-test press costs no focus. The
+      // hit resolves inside the anchored pid, so the press is allowed.
+      bridge.hitTestResult = (
+        code: 0,
+        json:
+            '{"role":"AXButton","name":"Notes button",'
+            '"attributes":{"pid":"42","axid":"77"}}',
+      );
+      final semantic = await call(server, 23, 'tools/call', {
+        'name': 'automation_act',
+        'arguments': {
+          'action': 'clickAt',
+          'windowId': 502,
+          'x': 10,
+          'y': 20,
+          'app': {'pid': 42},
+        },
+      });
+      final semanticPayload = payloadOf(semantic);
+      expect(semanticPayload['focusCost'], 'none');
+      expect(bridge.pressed, contains(77));
     });
   });
 
@@ -542,10 +588,7 @@ void main() {
       expect(payload['ok'], true, reason: '$payload');
       // The answer, not just "it was dispatched": without this an invoked
       // app tool is write-only and a caller can never read what it said.
-      expect(payload['result'], {
-        'ok': true,
-        'activeTab': 'boards',
-      });
+      expect(payload['result'], {'ok': true, 'activeTab': 'boards'});
     });
 
     test('a driver with no answer face adds nothing', () async {
@@ -580,80 +623,79 @@ void main() {
             Future<ResolvedSession>.value(
               _StubSession(
                 binding,
-                driver: BehavioralMacosDriver(
-                  bridge: bridge,
-                  targetPid: 42,
-                ),
+                driver: BehavioralMacosDriver(bridge: bridge, targetPid: 42),
               ),
             ),
       },
     );
 
-    test('a declined activation refuses, and the action is NOT dispatched',
-        () async {
-      final bridge = FakeAxDriverBridge()..declineActivation = true;
-      final server = serverWith(bridge);
-      final refused = await call(server, 50, 'tools/call', {
-        'name': 'automation_act',
-        'arguments': {
-          'action': 'clickAt',
-          'x': 10,
-          'y': 20,
-          'app': {'pid': 42},
-          'foreground': true,
-        },
-      });
-      expect(
-        (refused!['result'] as Map<String, Object?>)['isError'],
-        true,
-        reason: 'a refused activation is a refusal, not an ok',
-      );
-      expect(errorTextOf(refused), contains('did not become frontmost'));
-      // The refusal names the precondition that matters for a retry: a click
-      // needs a window on the current Space, and 0 means "cannot land here".
-      final details = (refused!['result'] as Map<String, Object?>)['content']
-          as List<Object?>;
-      expect(
-        details.toString(),
-        contains('onScreenWindows'),
-        reason: 'the receipt must say what was observed, not just refuse',
-      );
-      expect(
-        bridge.pressed,
-        isEmpty,
-        reason: 'nothing may be dispatched into an app that never took '
-            'focus',
-      );
-      expect(
-        bridge.setValues,
-        isEmpty,
-        reason: 'same for semantic writes',
-      );
-    });
-    test('a slow Space switch still counts as activated, with its cost named',
-        () async {
-      // The measured false refusal: activation landed, but after a 1.5s
-      // budget had already refused it. Waiting for the switch is correct;
-      // refusing a steal that is happening is not honesty, it is a lie in
-      // the other direction.
-      final bridge = FakeAxDriverBridge()..activationLagPolls = 12;
-      final server = serverWith(bridge);
-      final activated = await call(server, 51, 'tools/call', {
-        'name': 'automation_act',
-        'arguments': {
-          'action': 'clickAt',
-          'x': 10,
-          'y': 20,
-          'app': {'pid': 42},
-          'foreground': true,
-        },
-      });
-      final payload = payloadOf(activated);
-      expect(payload['ok'], true, reason: '$payload');
-      expect(payload['focusContract'], 'activated');
-      expect(payload['activatedAfterMs'], isA<int>());
-      expect(bridge.lastActivatedPid, 42);
-    });
+    test(
+      'a declined activation refuses, and the action is NOT dispatched',
+      () async {
+        final bridge = FakeAxDriverBridge()..declineActivation = true;
+        final server = serverWith(bridge);
+        final refused = await call(server, 50, 'tools/call', {
+          'name': 'automation_act',
+          'arguments': {
+            'action': 'clickAt',
+            'x': 10,
+            'y': 20,
+            'app': {'pid': 42},
+            'foreground': true,
+          },
+        });
+        expect(
+          (refused!['result'] as Map<String, Object?>)['isError'],
+          true,
+          reason: 'a refused activation is a refusal, not an ok',
+        );
+        expect(errorTextOf(refused), contains('did not become frontmost'));
+        // The refusal names the precondition that matters for a retry: a click
+        // needs a window on the current Space, and 0 means "cannot land here".
+        final details =
+            (refused!['result'] as Map<String, Object?>)['content']
+                as List<Object?>;
+        expect(
+          details.toString(),
+          contains('onScreenWindows'),
+          reason: 'the receipt must say what was observed, not just refuse',
+        );
+        expect(
+          bridge.pressed,
+          isEmpty,
+          reason:
+              'nothing may be dispatched into an app that never took '
+              'focus',
+        );
+        expect(bridge.setValues, isEmpty, reason: 'same for semantic writes');
+      },
+    );
+    test(
+      'a slow Space switch still counts as activated, with its cost named',
+      () async {
+        // The measured false refusal: activation landed, but after a 1.5s
+        // budget had already refused it. Waiting for the switch is correct;
+        // refusing a steal that is happening is not honesty, it is a lie in
+        // the other direction.
+        final bridge = FakeAxDriverBridge()..activationLagPolls = 12;
+        final server = serverWith(bridge);
+        final activated = await call(server, 51, 'tools/call', {
+          'name': 'automation_act',
+          'arguments': {
+            'action': 'clickAt',
+            'x': 10,
+            'y': 20,
+            'app': {'pid': 42},
+            'foreground': true,
+          },
+        });
+        final payload = payloadOf(activated);
+        expect(payload['ok'], true, reason: '$payload');
+        expect(payload['focusContract'], 'activated');
+        expect(payload['activatedAfterMs'], isA<int>());
+        expect(bridge.lastActivatedPid, 42);
+      },
+    );
   });
 
   group('MCP surface (ADR 0064)', () {
@@ -664,10 +706,13 @@ void main() {
         factories: {
           AutomationTransport.osAccessibility: (binding, endpoint, timeout) =>
               Future<ResolvedSession>.value(
-                _StubSession(binding, driver: BehavioralMacosDriver(
-                  bridge: bridge,
-                  targetPid: _anchorPid(endpoint),
-                )),
+                _StubSession(
+                  binding,
+                  driver: BehavioralMacosDriver(
+                    bridge: bridge,
+                    targetPid: _anchorPid(endpoint),
+                  ),
+                ),
               ),
         },
       );
@@ -690,10 +735,12 @@ void main() {
         defaultTransport: AutomationTransport.osAccessibility,
         factories: {
           AutomationTransport.osAccessibility: (binding, endpoint, timeout) =>
-              Future<ResolvedSession>.value(_StubSession(
-                binding,
-                driver: BehavioralMacosDriver(bridge: bridge),
-              )),
+              Future<ResolvedSession>.value(
+                _StubSession(
+                  binding,
+                  driver: BehavioralMacosDriver(bridge: bridge),
+                ),
+              ),
         },
       );
       final response = await call(server, 2, 'tools/call', {
@@ -716,10 +763,12 @@ void main() {
         defaultTransport: AutomationTransport.osAccessibility,
         factories: {
           AutomationTransport.osAccessibility: (binding, endpoint, timeout) =>
-              Future<ResolvedSession>.value(_StubSession(
-                binding,
-                driver: BehavioralMacosDriver(bridge: bridge),
-              )),
+              Future<ResolvedSession>.value(
+                _StubSession(
+                  binding,
+                  driver: BehavioralMacosDriver(bridge: bridge),
+                ),
+              ),
         },
       );
       final response = await call(server, 3, 'tools/call', {
@@ -742,13 +791,12 @@ void main() {
         defaultTransport: AutomationTransport.osAccessibility,
         factories: {
           AutomationTransport.osAccessibility: (binding, endpoint, timeout) =>
-              Future<ResolvedSession>.value(_StubSession(
-                binding,
-                driver: BehavioralMacosDriver(
-                  bridge: bridge,
-                  targetPid: 42,
+              Future<ResolvedSession>.value(
+                _StubSession(
+                  binding,
+                  driver: BehavioralMacosDriver(bridge: bridge, targetPid: 42),
                 ),
-              )),
+              ),
         },
       );
 
@@ -763,10 +811,7 @@ void main() {
         },
       });
       expect(payloadOf(typed)['ok'], true);
-      expect(
-        bridge.pidTypedText.single,
-        (pid: 42, text: 'yes'),
-      );
+      expect(bridge.pidTypedText.single, (pid: 42, text: 'yes'));
       expect(bridge.lastActivatedPid, isNull);
 
       // Anchored scroll posts to the pid (ADR 0008 / 0066), no activation.
@@ -792,10 +837,7 @@ void main() {
           'app': {'pid': 42},
         },
       });
-      expect(
-        (refused!['result'] as Map<String, Object?>)['isError'],
-        true,
-      );
+      expect((refused!['result'] as Map<String, Object?>)['isError'], true);
       expect(errorTextOf(refused), contains('foregroundRequired'));
 
       // Opt-in: activate the anchor, retry once, record the rung.
@@ -814,17 +856,18 @@ void main() {
       expect(bridge.lastActivatedPid, 42);
     });
 
-    test('automation_list_apps enumerates the anchorable record',
-        () async {
+    test('automation_list_apps enumerates the anchorable record', () async {
       final bridge = FakeAxDriverBridge();
       final server = ToolkitMcpServer(
         defaultTransport: AutomationTransport.osAccessibility,
         factories: {
           AutomationTransport.osAccessibility: (binding, endpoint, timeout) =>
-              Future<ResolvedSession>.value(_StubSession(
-                binding,
-                driver: BehavioralMacosDriver(bridge: bridge),
-              )),
+              Future<ResolvedSession>.value(
+                _StubSession(
+                  binding,
+                  driver: BehavioralMacosDriver(bridge: bridge),
+                ),
+              ),
         },
       );
       final response = await call(server, 6, 'tools/call', {
@@ -851,8 +894,7 @@ void main() {
       jobsDir.deleteSync(recursive: true);
     });
 
-    test('submit-and-detach: a failing plan lands a durable receipt',
-        () async {
+    test('submit-and-detach: a failing plan lands a durable receipt', () async {
       final plan = File('${jobsDir.parent.path}/unreachable-plan.yaml')
         ..writeAsStringSync('''
 sessions:
@@ -879,8 +921,11 @@ scenarios:
         await Future<void>.delayed(const Duration(milliseconds: 20));
       }
       expect(current!.status, 'failed');
-      expect(current.report?['ok'], false,
-          reason: 'the step failure rides the run report');
+      expect(
+        current.report?['ok'],
+        false,
+        reason: 'the step failure rides the run report',
+      );
       expect(current.report?['steps'], isNotNull);
 
       // The receipt is on disk and re-readable (survives restarts).
@@ -892,8 +937,7 @@ scenarios:
       expect(restored.status, 'failed');
     });
 
-    test('a passing plan lands the full run report in the receipt',
-        () async {
+    test('a passing plan lands the full run report in the receipt', () async {
       final bridge = FakeAxDriverBridge();
       final plan = File('${jobsDir.parent.path}/anchor-plan.yaml')
         ..writeAsStringSync('''
@@ -910,13 +954,15 @@ scenarios:
         directory: jobsDir.path,
         factories: {
           AutomationTransport.osAccessibility: (binding, endpoint, timeout) =>
-              Future<ResolvedSession>.value(_StubSession(
-                binding,
-                driver: BehavioralMacosDriver(
-                  bridge: bridge,
-                  targetPid: _anchorPid(endpoint),
+              Future<ResolvedSession>.value(
+                _StubSession(
+                  binding,
+                  driver: BehavioralMacosDriver(
+                    bridge: bridge,
+                    targetPid: _anchorPid(endpoint),
+                  ),
                 ),
-              )),
+              ),
         },
       );
       final job = queue.submit(planPath: plan.path);
@@ -931,8 +977,11 @@ scenarios:
       }
       expect(current!.status, 'succeeded');
       expect(current.report?['ok'], true);
-      expect(bridge.lastSnapshotPid, 4242,
-          reason: 'the plan session anchored by uri drives the anchored pid');
+      expect(
+        bridge.lastSnapshotPid,
+        4242,
+        reason: 'the plan session anchored by uri drives the anchored pid',
+      );
     });
   });
 }
@@ -1032,9 +1081,7 @@ final class _NullDriver implements AutomationDriver {
 
   @override
   Future<Snapshot> snapshot() async => Snapshot(
-    roots: [
-      const AxNode(role: 'application', name: 'stub'),
-    ],
+    roots: [const AxNode(role: 'application', name: 'stub')],
     capturedAt: DateTime.now().toUtc(),
     revision: 1,
   );

@@ -169,12 +169,19 @@ whose taps legitimately change no semantics.
 - `clickAt {windowId, x, y}` **without** `pixelInjection` → the semantic path:
 the point is hit-tested against the system-wide AX tree
 (`AXUIElementCopyElementAtPosition`) and the element's action is performed.
-No focus, no visible window needed, no synthesized event. **This is the
-background default.** It also enforces the anchor: a hit that resolves to
+No focus and no key window needed, no synthesized event. **This is the
+background default.** The point must still be uncovered on the current
+Space: the hit-test answers whatever is on screen there, so a window that
+is covered or on another Space resolves to the covering application.
+It also enforces the anchor: a hit that resolves to
 another application refuses (`window-local clickAt hit pid X, expected
 anchored pid Y`) instead of pressing a stranger's button.
 - `pixelInjection: true` → real pointer events posted to the pid. Needs the
 window on the current Space; refuses with the reason otherwise.
+
+The receipt names which path ran: `focusCost: "none"` for the AX press,
+`focusCost: "stealsFocus"` for pixels. Read it — an `ok` alone does not
+say whether the click was free.
 
 This is the same split Codex computer use uses, and it is why that product
 works in the background: its service imports `SCStream` / `SCContentFilter`

@@ -238,8 +238,9 @@ final class ToolkitMcpServer {
     final requested = params is Map<String, Object?>
         ? params['protocolVersion']
         : null;
-    final clientInfo =
-        params is Map<String, Object?> ? params['clientInfo'] : null;
+    final clientInfo = params is Map<String, Object?>
+        ? params['clientInfo']
+        : null;
     if (clientInfo is Map<Object?, Object?> && clientInfo['name'] is String) {
       _clientName = clientInfo['name'] as String;
     }
@@ -398,7 +399,8 @@ final class ToolkitMcpServer {
   Future<ResolvedSession> _session(
     Map<String, Object?> arguments, {
     String? affinityVerb,
-  }) async {    final session = await _attachSession(arguments, affinityVerb: affinityVerb);
+  }) async {
+    final session = await _attachSession(arguments, affinityVerb: affinityVerb);
     final gate = _consentGate;
     if (gate == null) return session;
     final authorizer = _osPermissionAuthorizer ??= OsPermissionAuthorizer(
@@ -528,8 +530,8 @@ final class ToolkitMcpServer {
           Platform.isMacOS &&
           _defaultTransport == AutomationTransport.osAccessibility) {
         try {
-          final endpoint =
-              _safariEndpoint ??= await SafariDriverEndpoint.spawnOnAnyPort();
+          final endpoint = _safariEndpoint ??=
+              await SafariDriverEndpoint.spawnOnAnyPort();
           return await _sessions.attachUri(
             endpoint.client.serverUri,
             AutomationTransport.webdriver,
@@ -576,7 +578,8 @@ final class ToolkitMcpServer {
       return null;
     }
     final app = arguments['app'];
-    final safariAnchor = app is Map<Object?, Object?> &&
+    final safariAnchor =
+        app is Map<Object?, Object?> &&
         (app['bundleId'] == 'com.apple.Safari' || app['name'] == 'Safari');
     final navigateFallback =
         affinityVerb == 'navigate' &&
@@ -645,7 +648,8 @@ final class ToolkitMcpServer {
     _applyMacosObservePrefs(session.driver, arguments);
     final snapshot = await session.driver.snapshot();
     final appAnchor = arguments['app'];
-    final safariAnchored = appAnchor is Map<Object?, Object?> &&
+    final safariAnchored =
+        appAnchor is Map<Object?, Object?> &&
         (appAnchor['bundleId'] == 'com.apple.Safari' ||
             appAnchor['name'] == 'Safari');
     final base = {
@@ -1012,17 +1016,15 @@ final class ToolkitMcpServer {
   }
 
   /// One receipt line for the presence record — the lens chip text.
-  static String _actReceiptLine(
-    String action,
-    Map<String, Object?> arguments,
-  ) {
+  static String _actReceiptLine(String action, Map<String, Object?> arguments) {
     switch (action) {
       case 'navigate':
         return 'navigate ${arguments['url']}';
       case 'clickAt':
         return 'click @ (${arguments['x']}, ${arguments['y']})';
       case 'click':
-        return 'click ${arguments['name'] ?? arguments['role'] ?? arguments['css'] ?? ''}'.trim();
+        return 'click ${arguments['name'] ?? arguments['role'] ?? arguments['css'] ?? ''}'
+            .trim();
       case 'type':
         final text = '${arguments['text'] ?? ''}';
         return 'type "${text.length > 24 ? '${text.substring(0, 24)}…' : text}"';
@@ -1031,11 +1033,12 @@ final class ToolkitMcpServer {
       case 'key':
         return 'key ${arguments['key']}';
       case 'scroll':
-        return 'scroll ${arguments['direction'] ?? ''} ${arguments['distance'] ?? ''}'.trim();
+        return 'scroll ${arguments['direction'] ?? ''} ${arguments['distance'] ?? ''}'
+            .trim();
       case 'evaluate':
         return 'evaluate';
       default:
-      return action;
+        return action;
     }
   }
 
@@ -1074,7 +1077,7 @@ final class ToolkitMcpServer {
   ) async {
     try {
       await session.driver.perform(automationAction);
-      return {'ok': true};
+      return {'ok': true, ..._focusCostOf(automationAction)};
     } on ForegroundRequiredException catch (error) {
       if (arguments['foreground'] != true) rethrow;
       final driver = session.driver;
@@ -1108,6 +1111,21 @@ final class ToolkitMcpServer {
       };
     }
   }
+
+  /// The price of the `clickAt` path just taken, on the receipt: the two
+  /// window-local paths are not equivalent, and `pixelInjection` reads like
+  /// a rendering option. A real pointer event abandons the background
+  /// guarantee (it needs the window on the current Space, and the host
+  /// treats it as the user's pointer) — the receipt says so by name. The
+  /// AX hit-test press costs no focus.
+  static Map<String, Object?> _focusCostOf(AutomationAction action) =>
+      switch (action) {
+        ClickAtAction(pixelInjection: true) => const {
+          'focusCost': 'stealsFocus',
+        },
+        ClickAtAction(windowId: _) => const {'focusCost': 'none'},
+        _ => const {},
+      };
 
   /// The evaluate result path: when the tier can return the value
   /// ([ExpressionEvaluator]), the act result carries it — the
@@ -1241,14 +1259,12 @@ final class ToolkitMcpServer {
     };
   }
 
-
   void _applyMacosObservePrefs(
     AutomationDriver driver,
     Map<String, Object?> arguments,
   ) {
     if (driver is! MacosDriver) return;
-    driver.preferWebContent =
-        arguments['preferWebContent'] != false;
+    driver.preferWebContent = arguments['preferWebContent'] != false;
   }
 
   MacosDriver? _resolveMacosDriver(ResolvedSession session) {
@@ -1259,9 +1275,7 @@ final class ToolkitMcpServer {
     return null;
   }
 
-  Future<Map<String, Object?>> _computer(
-    Map<String, Object?> arguments,
-  ) async {
+  Future<Map<String, Object?>> _computer(Map<String, Object?> arguments) async {
     final action = arguments['action'];
     if (action is! String) {
       throw const McpToolError('automation_computer needs action');
@@ -1313,9 +1327,7 @@ final class ToolkitMcpServer {
     return payload;
   }
 
-  Future<Map<String, Object?>> _preview(
-    Map<String, Object?> arguments,
-  ) async {
+  Future<Map<String, Object?>> _preview(Map<String, Object?> arguments) async {
     final op = arguments['op'] ?? 'frame';
     if (op is! String) {
       throw const McpToolError('automation_preview needs op start|frame|stop');
@@ -1340,7 +1352,9 @@ final class ToolkitMcpServer {
         final intervalMs = arguments['intervalMs'] is int
             ? arguments['intervalMs']! as int
             : 500;
-        final maxPx = arguments['maxPx'] is int ? arguments['maxPx']! as int : 640;
+        final maxPx = arguments['maxPx'] is int
+            ? arguments['maxPx']! as int
+            : 640;
         _previewSessions.remove(key)?.timer?.cancel();
         final capture = driver as OsWindowCapture;
         final sessionPreview = _WindowPreviewSession(
@@ -1371,7 +1385,9 @@ final class ToolkitMcpServer {
               'automation_preview frame needs an active preview or windowId',
             );
           }
-          final maxPx = arguments['maxPx'] is int ? arguments['maxPx']! as int : 640;
+          final maxPx = arguments['maxPx'] is int
+              ? arguments['maxPx']! as int
+              : 640;
           final bytes = await (driver as OsWindowCapture).windowScreenshot(
             windowId,
             maxPx: maxPx,
@@ -1820,8 +1836,10 @@ final class ToolkitMcpServer {
         // snapshots; one-time `sudo safaridriver --enable`).
         if (Platform.isMacOS)
           'safari': {
-            'autoRoute': _defaultTransport == AutomationTransport.osAccessibility,
-            'configuredWebdriver': _endpoints[AutomationTransport.webdriver] != null,
+            'autoRoute':
+                _defaultTransport == AutomationTransport.osAccessibility,
+            'configuredWebdriver':
+                _endpoints[AutomationTransport.webdriver] != null,
             'spawned': _safariEndpoint != null,
             'oneTimeSetup': 'sudo safaridriver --enable',
           },
@@ -2117,8 +2135,10 @@ final class ToolkitMcpServer {
             'pixelInjection': {
               'type': 'boolean',
               'description':
-                  'clickAt with windowId: pid-scoped pointer injection '
-                  '(computer-use lane; UA ADR 0008)',
+                  'clickAt with windowId: real pointer events to the pid — '
+                  'abandons the background guarantee (needs the window on '
+                  'the current Space); the receipt answers '
+                  'focusCost: stealsFocus',
             },
             'fromX': {'type': 'number', 'description': 'drag: press X'},
             'fromY': {'type': 'number', 'description': 'drag: press Y'},
@@ -2348,9 +2368,13 @@ final class ToolkitMcpServer {
             'maxPx': {'type': 'integer'},
             'image': {
               'type': 'boolean',
-              'description': 'Attach PNG image block on screenshot (default true)',
+              'description':
+                  'Attach PNG image block on screenshot (default true)',
             },
-            'ms': {'type': 'integer', 'description': 'wait: milliseconds (max 5000)'},
+            'ms': {
+              'type': 'integer',
+              'description': 'wait: milliseconds (max 5000)',
+            },
           },
         },
       ),
@@ -2724,7 +2748,6 @@ final class _ConsentSession implements ResolvedSession {
   @override
   Future<void> detach() => _inner.detach();
 }
-
 
 final class _WindowPreviewSession {
   _WindowPreviewSession({
