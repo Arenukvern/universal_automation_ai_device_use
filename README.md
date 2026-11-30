@@ -29,7 +29,7 @@ devices. Dart contracts, platform drivers, capture/WebRTC plumbing, plus an MCP
 [`universal_lexicon`](https://github.com/xsoulspace/dart_flutter_packages/tree/main/pkgs/universal_lexicon)
 in [`dart_flutter_packages`](https://github.com/xsoulspace/dart_flutter_packages).
 
-- 📖 **Docs:** [docs.page/arenukvern/universal_automation_ai_device_use](https://docs.page/arenukvern/universal_automation_ai_device_use/) (wiki + [DX FAQ](docs/DX_FAQ.mdx) + [llms.txt](llms.txt))
+- 📖 **Docs:** [docs.page/arenukvern/universal_automation_ai_device_use](https://docs.page/arenukvern/universal_automation_ai_device_use/) ([Design FAQ](docs/DESIGN_FAQ.mdx) · [DX FAQ](docs/DX_FAQ.mdx) · [llms.txt](llms.txt))
 - 🤝 **Contribute:** [guide](docs/contributing/contribution_guide.mdx) · [contributors](docs/contributing/contributors.mdx) · [code of conduct](CODE_OF_CONDUCT.md) · [security](SECURITY.md)
 
 **Charter:** [docs/NORTH_STAR.mdx](docs/NORTH_STAR.mdx) · **Decisions:** [docs/decisions/](docs/decisions/) · [AGENTS.md](AGENTS.md) · **Brand:** [docs/brand/](docs/brand/)
@@ -43,9 +43,46 @@ in [`dart_flutter_packages`](https://github.com/xsoulspace/dart_flutter_packages
 
 This monorepo holds the **universal automation** family: shared `AutomationDriver`
 contracts, semantic projections, conformance tests, platform drivers (macOS, Linux,
-Windows, CDP, WebDriver), screencast/capture helpers, and WebRTC sidecars. The
+CDP, WebDriver; Windows UIA **not shipped in releases yet**), screencast/capture helpers, and WebRTC sidecars. The
 agent-facing CLI and MCP server live in
 [`universal_automation_toolkit`](pkgs/universal_automation_toolkit/).
+
+## Architecture: one MCP server, many adapters
+
+Universal Automation exposes **one MCP server** (`universal-automation serve …`) and
+one `automation_*` tool surface (observe, act, capture/verify). Platform code plugs
+in as **adapter packages** registered on a single runtime registry — macOS, Linux,
+browser (CDP/WebDriver), Windows UIA (**not shipped in releases yet** — sidecar missing), and future Android, iOS, and Flutter tiers.
+
+Do **not** ship or configure separate per-platform MCP servers (`android-use`,
+`ios-use`, `macos-use`, …). That would duplicate browser tooling, capture, and
+config, let implementations drift, and force agents to learn which server to call.
+
+| Layer | Role |
+| --- | --- |
+| `universal_automation_interface` | Contracts only; no native code (ADR 0004) |
+| `universal_driver_*` / `universal_browser_*` | Adapters chosen at install or composition time |
+| `universal_automation_toolkit` | Plans, runner, MCP face, registry |
+
+**Lean default:** core + desktop OS adapter + optional browser tier (`serve --os`,
+`--cdp`). Flutter, mobile adapters, and harness/SDK are opt-in adapter dependencies on
+the **same** MCP entry. **oka may host UA** under its supervisor; UA does not embed or
+launch oka runners. Shared tools
+(screenshot, semantics tree, tap) cover common work; truly platform-specific
+behavior (e.g. Flutter hot reload) lives in named tool groups on that server, not a
+forked product. UA **never owns target lifecycle** (apps, emulators, simulators): **oka**
+creates targets and hands declared **`oka_devices`** id and typed **`vmServiceUri`** from
+its session manifest — UA never scrapes discovery output. Bounded subprocesses for tools
+like `adb` / `xcrun` go through **`oka_process`**; **`universal_tooling_runtime`** thins
+over that contract. The Flutter
+adapter stays thin over
+[`mcp_flutter`](https://github.com/Arenukvern/mcp_flutter)'s published attach-only driver
+(today `VmClient` plus `ToolkitDriver` in `flutter_mcp_harness`, planned as its own
+attach-only package). Optional adapter tool groups appear in `tools/list` only when the
+package is installed **and** the target is reachable, with `tools/list_changed` on
+appear/disappear — so agents are not drowned in 100+ tools by default.
+
+Durable rule: [ADR 0009](docs/decisions/0009_one_mcp_server_with_adapters.mdx).
 
 ## Packages
 
@@ -55,7 +92,8 @@ agent-facing CLI and MCP server live in
 | [`universal_automation_semantics`](pkgs/universal_automation_semantics/) ([pub](https://pub.dev/packages/universal_automation_semantics)) | Semantic views and family projections |
 | [`universal_automation_conformance`](pkgs/universal_automation_conformance/) ([pub](https://pub.dev/packages/universal_automation_conformance)) | Shared conformance harness |
 | [`universal_automation_toolkit`](pkgs/universal_automation_toolkit/) ([pub](https://pub.dev/packages/universal_automation_toolkit)) | CLI, plans, MCP server |
-| `universal_driver_*` ([macOS](https://pub.dev/packages/universal_driver_macos) · [Linux](https://pub.dev/packages/universal_driver_linux) · [Windows](https://pub.dev/packages/universal_driver_windows)) | Native OS automation |
+| `universal_driver_*` ([macOS](https://pub.dev/packages/universal_driver_macos) · [Linux](https://pub.dev/packages/universal_driver_linux)) | Native OS automation (preview tiers — see [Design FAQ](docs/DESIGN_FAQ.mdx)) |
+| [`universal_driver_windows`](https://pub.dev/packages/universal_driver_windows) | Windows UIA — **not shipped in releases yet** (Rust sidecar missing; package is protocol/stub only) |
 | `universal_browser_*` ([CDP](https://pub.dev/packages/universal_browser_cdp) · [WebDriver](https://pub.dev/packages/universal_browser_webdriver)) | Browser automation |
 | `universal_screencast` ([pub](https://pub.dev/packages/universal_screencast)) / `universal_capture_*` ([macOS](https://pub.dev/packages/universal_capture_macos) · [Flutter](https://pub.dev/packages/universal_capture_flutter)) | Frames and capture |
 | `universal_webrtc` ([pub](https://pub.dev/packages/universal_webrtc)) / `universal_webrtc_raw` ([pub](https://pub.dev/packages/universal_webrtc_raw)) | WebRTC helpers |
@@ -66,14 +104,24 @@ Publish order and migration notes: [ADR 0001](docs/decisions/0001_drivers_into_u
 
 ## Quick start (toolkit + MCP)
 
-From a clone of this repository:
+Install the prebuilt MCP/CLI binary (no Dart required on macOS arm64 / Linux x64 / Windows x64):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Arenukvern/universal_automation_ai_device_use/main/install.sh | bash
+```
+
+```powershell
+irm https://raw.githubusercontent.com/Arenukvern/universal_automation_ai_device_use/main/install.ps1 | iex
+```
+
+macOS downloads are **preview (unsigned)** until release signing is enabled
+([RELEASING.md](RELEASING.md)). To build from source instead:
 
 ```sh
 ./plugin/install.sh
 ```
 
-That builds the AOT `universal-automation` binary and links it into
-`~/.local/bin`. Point your MCP client at the bundled config in
+That runs `dart build cli` and links the binary into `~/.local/bin`. Point your MCP client at the bundled config in
 [`plugin/mcp.json`](plugin/mcp.json) (stdio `serve --os` by default), or run
 commands directly:
 

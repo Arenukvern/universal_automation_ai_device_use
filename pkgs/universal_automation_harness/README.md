@@ -8,10 +8,20 @@ in-app agent execute. Dart is the source of truth; snapshots are the
 agent interchange.
 
 One vocabulary, no parallel Darts: this package depends on the toolkit
-and the interface, never redefines them. The next harness release will
-require **`universal_automation_toolkit` ^0.5.0**, which re-exports
-**`universal_automation_semantics` 0.5** via `compose.dart`. The relation to oka's
-`resource_composition` is recorded in ADR 0004 — components here are
+and the interface, never redefines them. Intra-workspace `universal_automation_toolkit`
+constraints are synced on each dart_changesets version PR (see
+[RELEASING.md](https://github.com/Arenukvern/universal_automation_ai_device_use/blob/main/RELEASING.md));
+harness releases that adopt a new toolkit version ship in the same release PR after toolkit.
+
+**Pub dependency:** match `universal_automation_toolkit` to the harness version you depend on —
+`^0.6.1` for harness **0.3.2** on pub.dev today; **`^0.6.2` or newer** for harness **0.3.3+**
+after the toolkit **0.6.2** co-release train.
+
+**Co-release train:** toolkit **0.6.2** documents the GitHub binary distribution path for CLI/serve
+artifacts (after the **0.6.1** immutable-draft upload train). Harness **0.3.3** bumps the
+`universal_automation_toolkit` constraint from `^0.6.1` to `^0.6.2` via dart_changesets version
+sync in the same release PR as toolkit.
+The relation to oka's `resource_composition` is recorded in ADR 0004 — components here are
 structurally compatible with its `Component` values; the hosted
 dependency flips when that package publishes (the assembly/validation
 vocabulary in this package is automation-specific, so nothing forks).

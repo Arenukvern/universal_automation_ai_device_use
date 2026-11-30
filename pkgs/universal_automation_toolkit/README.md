@@ -203,8 +203,28 @@ exception). CLI: `screenshot --list-windows` / `--window-id` /
 
 Build note: the AOT binary **must** use `dart build cli` —
 `dart compile exe` silently drops the native code assets (the macOS
-driver dylib). `plugins/universal-automation/install.sh` builds and
-symlinks it.
+driver dylib). Prebuilt installs: `curl -fsSL …/install.sh | bash` from
+the repo root (see [RELEASING.md](../../RELEASING.md)); from source use
+[`plugin/install.sh`](../../plugin/install.sh). macOS release binaries are
+**preview (unsigned)** until signing secrets are configured.
+
+## Release binaries (GitHub)
+
+From **0.6.2** onward, each toolkit release train attaches four platform
+archives plus `checksums.txt` to the GitHub release (draft-then-publish
+in [RELEASING.md](../../RELEASING.md)). After the version-packages PR merges,
+`publish.yml` tags `universal_automation_toolkit-v*` and runs
+`release-binaries-build`, `toolkit-github-release`, and `release-binaries-publish`.
+
+**0.6.1** is on pub.dev but its GitHub release is a **draft with no binary
+assets** — prepare failed because a read-only token cannot see draft
+releases ([#54](https://github.com/Arenukvern/universal_automation_ai_device_use/pull/54):
+prepare now verifies the git tag via ls-remote only, and draft-aware GitHub
+release lookup using a paginated releases list runs in the publish job with
+`contents: write`). **`0.6.0`** also has no
+GitHub archives (immutable publish before CI could upload). For binary
+installs, pin **`0.6.2` or later** (`install.sh --version …` / `install.ps1
+-Version …`), or use [`plugin/install.sh`](../../plugin/install.sh) from source.
 
 ## Non-claims
 

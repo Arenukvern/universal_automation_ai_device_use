@@ -597,6 +597,156 @@ void main() {
     });
   });
 
+  group('auditPublishedLatestErrors', () {
+    final fixForwardPackages = [
+      WorkspacePackage(
+        name: 'universal_pkg_a',
+        version: '0.5.0',
+        pubspecPath: 'x/a',
+        workspaceDeps: {},
+      ),
+      WorkspacePackage(
+        name: 'universal_pkg_b',
+        version: '0.3.0',
+        pubspecPath: 'x/b',
+        workspaceDeps: {'universal_pkg_a': '^0.5.0'},
+      ),
+    ];
+
+    const fixForwardPubVersions = {
+      'universal_pkg_a': ['0.4.0'],
+      'universal_pkg_b': ['0.2.0'],
+    };
+
+    const fixForwardReleaseSet = {'universal_pkg_a', 'universal_pkg_b'};
+
+    test('release-PR in-train sibling satisfies with in-train version', () {
+      final findings = auditPublishedLatestErrors(
+        packages: fixForwardPackages,
+        workspaceNames: {'universal_pkg_a', 'universal_pkg_b'},
+        pubDevVersions: fixForwardPubVersions,
+        publishedLatestDeps: {
+          'universal_pkg_b': {'universal_pkg_a': '^0.5.0'},
+        },
+        releaseSet: fixForwardReleaseSet,
+        releasePrMode: true,
+      );
+      expect(findings.errors, isEmpty);
+      expect(findings.warnings, isEmpty);
+    });
+
+    test('release-PR warns when in-train satisfies but dep not in release set', () {
+      final packages = [
+        WorkspacePackage(
+          name: 'universal_pkg_x',
+          version: '2.0.0',
+          pubspecPath: 'x/x',
+          workspaceDeps: {},
+        ),
+        WorkspacePackage(
+          name: 'universal_pkg_b',
+          version: '0.5.0',
+          pubspecPath: 'x/b',
+          workspaceDeps: {},
+        ),
+      ];
+      final findings = auditPublishedLatestErrors(
+        packages: packages,
+        workspaceNames: {'universal_pkg_x', 'universal_pkg_b'},
+        pubDevVersions: {
+          'universal_pkg_x': ['1.0.0'],
+          'universal_pkg_b': ['0.4.0'],
+        },
+        publishedLatestDeps: {
+          'universal_pkg_x': {'universal_pkg_b': '^0.5.0'},
+        },
+        releaseSet: {'universal_pkg_x'},
+        releasePrMode: true,
+      );
+      expect(findings.errors, isEmpty);
+      expect(findings.warnings, isNotEmpty);
+    });
+
+    test('release-PR errors when in-train does not satisfy (^0.5.0 vs 0.4.1)', () {
+      final packages = [
+        WorkspacePackage(
+          name: 'universal_pkg_x',
+          version: '2.0.0',
+          pubspecPath: 'x/x',
+          workspaceDeps: {},
+        ),
+        WorkspacePackage(
+          name: 'universal_pkg_b',
+          version: '0.4.1',
+          pubspecPath: 'x/b',
+          workspaceDeps: {},
+        ),
+      ];
+      final findings = auditPublishedLatestErrors(
+        packages: packages,
+        workspaceNames: {'universal_pkg_x', 'universal_pkg_b'},
+        pubDevVersions: {
+          'universal_pkg_x': ['1.0.0'],
+          'universal_pkg_b': ['0.4.0'],
+        },
+        publishedLatestDeps: {
+          'universal_pkg_x': {'universal_pkg_b': '^0.5.0'},
+        },
+        releaseSet: {'universal_pkg_x', 'universal_pkg_b'},
+        releasePrMode: true,
+      );
+      expect(findings.errors, isNotEmpty);
+      expect(findings.warnings, isEmpty);
+    });
+
+    test('release-PR audit exits 1 when train cannot satisfy constraint', () async {
+      final packages = [
+        WorkspacePackage(
+          name: 'universal_pkg_x',
+          version: '2.0.0',
+          pubspecPath: 'x/x',
+          workspaceDeps: {},
+        ),
+        WorkspacePackage(
+          name: 'universal_pkg_b',
+          version: '0.4.1',
+          pubspecPath: 'x/b',
+          workspaceDeps: {},
+        ),
+      ];
+      final code = await runAuditPublished(
+        packages: packages,
+        workspaceNames: {'universal_pkg_x', 'universal_pkg_b'},
+        catalog: _FakePubDevGateway(
+          versions: {
+            'universal_pkg_x': ['1.0.0'],
+            'universal_pkg_b': ['0.4.0'],
+          },
+          latestDeps: {
+            'universal_pkg_x': {'universal_pkg_b': '^0.5.0'},
+          },
+        ),
+        releasePrMode: true,
+      );
+      expect(code, 1);
+    });
+
+    test('main/post-publish still errors on broken pub.dev latest', () {
+      final findings = auditPublishedLatestErrors(
+        packages: fixForwardPackages,
+        workspaceNames: {'universal_pkg_a', 'universal_pkg_b'},
+        pubDevVersions: fixForwardPubVersions,
+        publishedLatestDeps: {
+          'universal_pkg_a': {'universal_pkg_b': '^0.4.0'},
+        },
+        releaseSet: fixForwardReleaseSet,
+        releasePrMode: false,
+      );
+      expect(findings.errors, isNotEmpty);
+      expect(findings.warnings, isEmpty);
+    });
+  });
+
   group('runAuditPublished', () {
     test('fails closed when pub.dev is unreachable', () async {
       final packages = [

@@ -1,12 +1,16 @@
 # Manual post-publish verification: every workspace package latest on pub.dev
 # must resolve sibling dependencies (fail closed).
 #
-# Also runs automatically at the end of `dart run tool/publish_in_order.dart --publish`.
+# Callable from other workflows; also scheduled for drift detection off-train.
 
 name: Post-publish audit
 
 on:
+  workflow_call:
   workflow_dispatch:
+  schedule:
+    # Daily strict audit for manual/off-train publishes (06:00 UTC).
+    - cron: '0 6 * * *'
 
 permissions:
   contents: read
@@ -19,6 +23,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Setup Dart SDK
         uses: dart-lang/setup-dart@v1
