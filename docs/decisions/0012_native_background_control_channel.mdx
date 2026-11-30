@@ -1,0 +1,85 @@
+---
+title: Native background control channel — no web between native surfaces
+status: Accepted
+date: 2026-11-30
+---
+
+# ADR 0012 — Native background control channel
+
+## Context
+
+The background-only roadmap's step 4 originally proposed a "web-control
+channel" (JS bridge or owned webview) to reach page controls while an app
+is not frontmost. That framing is wrong for this family: the surfaces we
+drive are native — a macOS app reached through AX/pid-scoped events, and
+a Flutter app reached through the VM service. Both already have native
+channels. Inserting a web layer between two native processes would add a
+transport, a consent surface and a new failure mode without adding
+capability.
+
+Family ADR 0064 states the governing law: *focus is a property of event
+routing, not of the task*, with focus as an explicit, recorded last
+resort. UA ADR 0009 adds the zero-activation law for Safari.
+
+## Decision
+
+1. **Anchored semantic clicks resolve from the target's own tree.** For a
+   `clickAt` with `windowId` and no `pixelInjection`, the driver first
+   finds the innermost bounded node in `snapshotOfApp(anchorPid)` whose
+   bounds contain the window-local point, and presses that node's own AX
+   handle (`_anchoredHandleAt` in `macos_driver.dart`). The system-wide
+   `AXUIElementCopyElementAtPosition` hit-test remains only as a fallback
+   for trees that expose no bounds; a hit on a different pid is still
+   refused. No focus change, no screen-space dependency in the primary
+   path. `focusCost: none` names the receipt.
+2. **An empty tree is materialized without raising.** `automation_observe`
+   accepts `waitForTreeMs`; with an app anchor on the macOS tier the
+   driver sends the native assistive kick and re-observes by pid until a
+   bounded control appears or the budget is spent. The receipt carries
+   `backgroundTree.focusChanged: false`. Diagnosis remedies lead with
+   this route; `foreground: true` is an explicit last resort, not the
+   default answer to `windowOffScreen` or `windowNotExposed`.
+3. **`invoke` prefers the native app-tool channel.** With a configured
+   `vmService` endpoint and a desktop-default server, `invoke` attaches
+   to the instrumented Flutter app before any browser affinity. The app's
+   agent tools are called over the VM service and the answer rides back
+   on the receipt through `ToolResultSource`. `routedTo.transport` says
+   `vmService` and names the absence of a web/webview hop. No JS bridge,
+   no owned webview, no page injected into a browser. `navigate`,
+   `evaluate` and `console` keep their browser affinity (ADR 0003).
+4. **Dispatch is not delivery.** The existing `expectChange` closing read
+   stays the falsification for pid-posted keyboard/pointer/scroll events;
+   an unchanged tree reports `ok: false, reason: noChange`.
+
+## Consequences
+
+- A window on another Space or behind the frontmost app is addressable
+  for observation, capture and semantic actuation without a focus steal.
+  A jump to the foreground is now visible in the receipt instead of
+  being the hidden cost of an empty observation.
+- App tools work natively while the Flutter app is invisible or
+  unfocused; no new consent or process ownership is introduced.
+- Bridges without the assistive kick refuse by name; they do not fall
+  back to activation.
+
+## Non-claims
+
+- An AX press actually changing state on a genuinely background,
+  uncovered target is **still unmeasured** from this automation harness:
+  harness-launched apps attach to a different GUI session. The code path
+  and its unit evidence exist; the live proof does not.
+- A hidden/off-Space app can still keep its AX tree opaque. The kick is
+  best-effort and the receipt reports `notExposed` honestly.
+- `evaluate` remains a browser/instrumented-tier capability; this ADR
+  does not add expression evaluation to the OS tier.
+- Screen capture still depends on the separate Screen Recording TCC
+  grant and on the executable's file identity (`captureRefused`).
+
+## Evidence
+
+- `universal_driver_macos/test/macos_driver_test.dart`: anchored-tree
+  click resolves without a system hit-test; assistive kick yields a tree
+  with `focusChanged: false`; an opaque tree names its remedy.
+- `universal_automation_toolkit/test/tier_routing_test.dart`: `invoke`
+  routes to `vmService` with the app's answer on the receipt.
+- `observation_diagnosis_test.dart`: background-first remedies.

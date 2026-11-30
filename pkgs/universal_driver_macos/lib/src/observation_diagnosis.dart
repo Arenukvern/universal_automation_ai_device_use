@@ -77,22 +77,27 @@ const _noWindowOpen =
 
 const _windowOffScreen =
     'the application has window(s) but none is on screen (another Space, '
-    'Stage Manager, minimized, or a hidden application): raise it — '
-    'automation_act with foreground: true on a harmless verb for this app '
-    '— then observe again. A hidden window is still addressable: list it '
-    'with automation_screenshot listWindows + onScreenOnly: false, then '
-    'capture or click it by windowId';
+    'Stage Manager, minimized, or a hidden application): ask the app for '
+    'its tree in the background — automation_observe with app:{pid} and '
+    'waitForTreeMs: 1500 (assistive kick, focusChanged: false). A hidden '
+    'window stays addressable: list it with automation_screenshot '
+    'listWindows + onScreenOnly: false, then capture it by windowId, and '
+    'act through the app-tool channel or a semantic AX action. Only as an '
+    'explicit last resort: automation_act with foreground: true raises it.';
 
 const _visibleButNotExposed =
     'a window is on screen but the accessibility tree holds nothing to '
-    'act on: observe again — Chromium/Electron applications materialize '
-    'their tree asynchronously after the assistive kick, and only while '
-    'the window is visible';
+    'act on: automation_observe with app:{pid} and waitForTreeMs: 1500 '
+    'asks the app to materialize its tree without activation — '
+    'Chromium/Electron trees arrive asynchronously and the receipt names '
+    'focusChanged: false. Raising with foreground: true is an explicit '
+    'last resort, not the default remedy.';
 
 const _unknownExposureNoWindow =
     'the accessibility tree holds no window for this application (hidden, '
-    'on another Space, or not yet materialized): raise it — automation_act '
-    'with foreground: true — or observe again';
+    'on another Space, or not yet materialized): observe again with '
+    'app:{pid} + waitForTreeMs: 1500 (background assistive kick); '
+    'foreground: true only as an explicit last resort';
 
 const _unknownExposureEmptyTree =
     'a window is exposed but carries no controls: observe again (the tree '

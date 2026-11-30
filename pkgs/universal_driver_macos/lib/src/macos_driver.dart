@@ -701,6 +701,79 @@ class MacosDriver
     return snapshot;
   }
 
+  /// Materializes an application's AX tree without raising it (ADR 0012).
+  ///
+  /// The assistive kick is explicit and observably not a focus change: it
+  /// asks the app to expose its tree, then re-observes by pid until a
+  /// control appears or [waitMs] is spent. A window on another Space can
+  /// legitimately stay opaque — the result names that instead of
+  /// escalating to `foreground: true`.
+  Future<Map<String, Object?>> awaitBackgroundTree({
+    required int pid,
+    int waitMs = 1500,
+    int pollMs = 150,
+  }) async {
+    if (bridge case final AccessibilityKickBridge kick) {
+      final asked = kick.requestAccessibilityJson(pid);
+      if (asked.code != 0) {
+        throw ProtocolException(
+          'assistive kick refused for pid $pid (code ${asked.code})',
+          code: asked.code,
+        );
+      }
+    } else {
+      throw const DriverUnsupportedException(
+        'this bridge has no background assistive kick; it cannot '
+        'materialize an app tree without focus. Re-observe, or use the '
+        'app-tool channel over the VM service.',
+      );
+    }
+    final deadline = DateTime.now().add(
+      Duration(milliseconds: waitMs.clamp(0, 5000)),
+    );
+    var controls = 0;
+    var nodes = 0;
+    while (true) {
+      final snapshot = await snapshotOfApp(pid);
+      nodes = 0;
+      controls = 0;
+      for (final root in snapshot.roots) {
+        for (final node in root.walk()) {
+          nodes++;
+          if (node.bounds == null) continue;
+          final role = node.role.toLowerCase();
+          if (role == 'menu' || role == 'menuitem') continue;
+          controls++;
+        }
+      }
+      if (controls > 0) {
+        return {
+          'state': 'ok',
+          'pid': pid,
+          'controls': controls,
+          'nodes': nodes,
+          'focusChanged': false,
+        };
+      }
+      if (!DateTime.now().isBefore(deadline)) {
+        return {
+          'state': 'notExposed',
+          'pid': pid,
+          'controls': 0,
+          'nodes': nodes,
+          'focusChanged': false,
+          'remedy':
+              'the app kept its tree opaque without activation. Keep the '
+              'window visible, use the app-tool channel over the VM '
+              'service, or make foreground: true an explicit choice.',
+        };
+      }
+      await Future<void>.delayed(
+        Duration(milliseconds: pollMs.clamp(25, 500)),
+      );
+    }
+  }
+
   Snapshot _snapshotFrom(BridgeJsonResult result) {
     final root = _nodeFromResult(result, 'snapshot');
     _revision += 1;
@@ -1269,21 +1342,66 @@ class MacosDriver
     final bounds = window.bounds!;
     final screenX = bounds.left + x;
     final screenY = bounds.top + y;
-    final node = await elementAtPosition(screenX, screenY);
-    final hitPid = int.tryParse(node.attributes['pid'] ?? '');
-    if (anchorPid != null && hitPid != null && hitPid != anchorPid) {
-      throw ProtocolException(
-        'window-local clickAt hit pid $hitPid, expected anchored pid $anchorPid',
-        code: 6,
-      );
+    // Background default (ADR 0012): resolve the target from the ANCHORED
+    // application's own AX tree first. That tree exists for an app on
+    // another Space or behind the frontmost one, so no focus change and
+    // no screen-space hit-test are needed. The system-wide hit-test below
+    // stays as a fallback for trees that expose no bounds (web content is
+    // the common case) — it deliberately refuses a hit on a stranger.
+    var handle = anchorPid == null
+        ? null
+        : await _anchoredHandleAt(anchorPid, screenX, screenY);
+    if (handle == null) {
+      final node = await elementAtPosition(screenX, screenY);
+      final hitPid = int.tryParse(node.attributes['pid'] ?? '');
+      if (anchorPid != null && hitPid != null && hitPid != anchorPid) {
+        throw ProtocolException(
+          'window-local clickAt hit pid $hitPid, expected anchored pid '
+          '$anchorPid',
+          code: 6,
+        );
+      }
+      handle = int.tryParse(node.attributes['axid'] ?? '');
     }
-    final handle = int.tryParse(node.attributes['axid'] ?? '');
     if (handle == null) {
       throw ElementNotFoundException('position', '$x,$y');
     }
     for (var press = 1; press <= clickCount.clamp(1, 3); press++) {
       _check(bridge.press(handle), 'press (window-local)');
     }
+  }
+
+  /// The AX handle of the innermost node of [pid]'s tree covering the
+  /// screen point. Bounds come from the application's own accessibility
+  /// tree, not from what happens to be on screen, so an uncovered or
+  /// off-Space window still resolves. `null` means "no bounded node" —
+  /// the caller falls back to the system hit-test and names the refusal.
+  Future<int?> _anchoredHandleAt(int pid, double x, double y) async {
+    final snapshot = await snapshotOfApp(pid);
+    AxNode? best;
+    var bestArea = double.infinity;
+    for (final root in snapshot.roots) {
+      for (final node in root.walk()) {
+        final bounds = node.bounds;
+        if (bounds == null || bounds.width <= 0 || bounds.height <= 0) {
+          continue;
+        }
+        if (x < bounds.left ||
+            y < bounds.top ||
+            x > bounds.left + bounds.width ||
+            y > bounds.top + bounds.height) {
+          continue;
+        }
+        final nodePid = int.tryParse(node.attributes['pid'] ?? '');
+        if (nodePid != null && nodePid != pid) continue;
+        final area = bounds.width * bounds.height;
+        if (area < bestArea && node.attributes.containsKey('axid')) {
+          best = node;
+          bestArea = area;
+        }
+      }
+    }
+    return best == null ? null : int.tryParse(best.attributes['axid'] ?? '');
   }
 
   Future<void> _click({String? role, String? name}) async {

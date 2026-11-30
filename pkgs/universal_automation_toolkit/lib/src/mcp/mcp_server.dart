@@ -459,11 +459,27 @@ final class ToolkitMcpServer {
     return null;
   }
 
+  /// The native app-tool channel (ADR 0012): a Flutter app instrumented
+  /// with `mcp_toolkit` registers AgentCallEntry tools, and the VM service
+  /// calls them directly. No browser, webview or JS bridge sits between
+  /// the MCP server and either native surface.
+  Uri? _configuredNativeApp() => _endpoints[AutomationTransport.vmService];
+
+  /// `invoke` prefers the native app channel over a browser tier. The
+  /// answer rides back on the receipt through [ToolResultSource].
+  bool _willRouteToNativeApp(Map<String, Object?> arguments, String? verb) =>
+      verb == 'invoke' &&
+      parseTransport(arguments['transport']) == null &&
+      arguments['endpoint'] == null &&
+      _defaultTransport == AutomationTransport.osAccessibility &&
+      _configuredNativeApp() != null;
+
   /// True when this call's arguments would affinity-route to the
   /// browser tier (the same predicate [_attachSession] applies).
   bool _willRouteToBrowser(Map<String, Object?> arguments, String? verb) =>
       verb != null &&
       instrumentedAffinityVerbs.contains(verb) &&
+      !_willRouteToNativeApp(arguments, verb) &&
       parseTransport(arguments['transport']) == null &&
       arguments['endpoint'] == null &&
       _defaultTransport == AutomationTransport.osAccessibility &&
@@ -480,6 +496,15 @@ final class ToolkitMcpServer {
         affinityVerb != null &&
         instrumentedAffinityVerbs.contains(affinityVerb) &&
         _defaultTransport == AutomationTransport.osAccessibility) {
+      // ADR 0012: app tools are native. `invoke` reaches an instrumented
+      // Flutter app over the VM service before any browser affinity —
+      // there is no web hop between two native surfaces.
+      final nativeApp = _willRouteToNativeApp(arguments, affinityVerb)
+          ? _configuredNativeApp()
+          : null;
+      if (nativeApp != null) {
+        return _sessions.attachUri(nativeApp, AutomationTransport.vmService);
+      }
       // ADR 0003 affinity routing: an instrumented-only verb on a
       // desktop-default server follows the configured browser tier.
       final browser = _configuredBrowser();
@@ -647,8 +672,28 @@ final class ToolkitMcpServer {
     final agentId = _agentId(arguments);
     final presence = _recordPresence(session, agentId, 'observe');
     _applyMacosObservePrefs(session.driver, arguments);
-    final snapshot = await session.driver.snapshot();
+    var snapshot = await session.driver.snapshot();
     final appAnchor = arguments['app'];
+    // ADR 0012: materialize the anchored app's tree in the background
+    // instead of raising it. Explicit by the caller's budget; the receipt
+    // names focusChanged: false so an empty tree cannot be mistaken for a
+    // focus steal that "fixed" it.
+    final waitForTreeMs = arguments['waitForTreeMs'];
+    Map<String, Object?>? backgroundTree;
+    if (waitForTreeMs is int && waitForTreeMs > 0) {
+      final anchorPid = appAnchor is Map<Object?, Object?>
+          ? appAnchor['pid']
+          : null;
+      if (anchorPid is num) {
+        if (session.driver case final MacosDriver driver) {
+          backgroundTree = await driver.awaitBackgroundTree(
+            pid: anchorPid.toInt(),
+            waitMs: waitForTreeMs,
+          );
+          snapshot = await session.driver.snapshot();
+        }
+      }
+    }
     final safariAnchored =
         appAnchor is Map<Object?, Object?> &&
         (appAnchor['bundleId'] == 'com.apple.Safari' ||
@@ -659,6 +704,7 @@ final class ToolkitMcpServer {
       'transport': session.binding.transport.name,
       'url': session.url?.toString(),
       'agentId': agentId,
+      if (backgroundTree != null) 'backgroundTree': backgroundTree,
       // ADR 0009 amendment receipt: Safari anchored on the OS tier —
       // what works here and what the tracked session would add.
       if (safariAnchored &&
@@ -859,6 +905,9 @@ final class ToolkitMcpServer {
     final routedBrowser = _willRouteToBrowser(arguments, action)
         ? _configuredBrowser()
         : null;
+    final routedNative = _willRouteToNativeApp(arguments, action)
+        ? _configuredNativeApp()
+        : null;
     final session = await _session(arguments, affinityVerb: action);
     final agentId = _agentId(arguments);
     final profileName = arguments['profile'];
@@ -883,6 +932,15 @@ final class ToolkitMcpServer {
         ),
         'action': action,
         'agentId': agentId,
+        if (routedNative != null)
+          'routedTo': {
+            'transport': AutomationTransport.vmService.name,
+            'endpoint': '$routedNative',
+            'reason':
+                '"invoke" is a native app tool (ADR 0012): it crossed the '
+                'VM service into the instrumented Flutter app, with no '
+                'web or webview hop and no focus change',
+          },
         if (routedBrowser != null)
           'routedTo': {
             'transport': routedBrowser.transport.name,
@@ -1847,6 +1905,14 @@ final class ToolkitMcpServer {
       },
       'routing': {
         'instrumentedAffinityVerbs': instrumentedAffinityVerbs.toList(),
+        // ADR 0012: `invoke` prefers the native app-tool channel.
+        'nativeAppTierConfigured': _configuredNativeApp() != null,
+        if (_configuredNativeApp() != null)
+          'nativeAppTier': {
+            'transport': AutomationTransport.vmService.name,
+            'endpoint': '${_configuredNativeApp()}',
+            'verb': 'invoke',
+          },
         'browserTierConfigured': browser != null,
         if (browser != null)
           'browserTier': {
@@ -2035,6 +2101,16 @@ final class ToolkitMcpServer {
                   'macOS OS tier: prefer AXWebArea subtree when walking '
                   '(default true). Set false for full-application trees.',
             },
+            'waitForTreeMs': {
+              'type': 'integer',
+              'description':
+                  'macOS tier with an app anchor: ask that app to expose '
+                  'its AX tree without activating it, then re-observe '
+                  'until a control appears or the budget is spent '
+                  '(max 5000). The receipt answers focusChanged: false. '
+                  'This is the background route out of an empty tree — '
+                  'foreground: true is an explicit last resort.',
+            },
           },
         },
       ),
@@ -2049,10 +2125,13 @@ final class ToolkitMcpServer {
             'target refuse with foregroundRequired unless foreground: true '
             '(then the anchor is activated and the retry recorded). Tier '
             'notes: navigate/evaluate/invoke/console have no desktop-tier '
-            'surface — on an osAccessibility server they affinity-route to '
-            'a configured browser tier (routedTo says so); with none '
-            'configured navigate opens the OS default browser (untracked '
-            'surface) and evaluate/invoke/console refuse. evaluate returns '
+            'surface — on an osAccessibility server, `invoke` affinity-'
+            'routes to a configured native Flutter app over the VM '
+            'service first (ADR 0012, no web/webview); navigate/evaluate/'
+            'console follow a configured browser tier instead (routedTo '
+            'says so). With neither configured, navigate opens the OS '
+            'default browser (untracked surface) and evaluate/invoke/'
+            'console refuse. evaluate returns '
             'the expression\'s value as `result` (unserializable values as '
             'a type/description descriptor; a page exception as '
             'ok:false + error details). console returns and clears the '

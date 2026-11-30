@@ -236,6 +236,96 @@ void main() {
       contains('configure a browser tier'),
     );
   });
+
+  test('invoke affinity-routes to the native app tool over the VM service '
+      '— no browser, webview or focus change (ADR 0012)', () async {
+    final native = Uri.parse('http://127.0.0.1:8181/TOKEN=/');
+    final server = ToolkitMcpServer(
+      endpoints: {AutomationTransport.vmService: native},
+      defaultTransport: AutomationTransport.osAccessibility,
+      factories: {
+        AutomationTransport.vmService: (binding, endpoint, timeout) =>
+            Future<ResolvedSession>.value(_NativeAppSession(binding)),
+        AutomationTransport.osAccessibility: (binding, endpoint, timeout) =>
+            Future<ResolvedSession>.value(_OsStubSession(binding)),
+      },
+    );
+    final payload = payloadOf(await call(server, 6, 'tools/call', {
+      'name': 'automation_act',
+      'arguments': {
+        'action': 'invoke',
+        'name': 'shell_open_tab',
+        'args': {'tab': 'notes'},
+      },
+    }));
+    expect(payload['ok'], true, reason: '$payload');
+    final routed = payload['routedTo'] as Map<String, Object?>;
+    expect(routed['transport'], 'vmService');
+    expect('$routed', contains('no web'));
+    expect(payload['result'], {
+      'name': 'shell_open_tab',
+      'ok': true,
+    });
+    final caps = payloadOf(await call(server, 7, 'tools/call', {
+      'name': 'automation_capabilities',
+      'arguments': {},
+    }));
+    final routing = caps['routing'] as Map<String, Object?>;
+    expect(routing['nativeAppTierConfigured'], true);
+  });
+}
+
+/// A native app-tool driver: the app's answer crosses the VM service
+/// (ADR 0012), never a browser or a webview.
+final class _NativeAppDriver implements AutomationDriver, ToolResultSource {
+  Map<String, Object?>? _last;
+
+  @override
+  Map<String, Object?>? get lastToolResult => _last;
+
+  @override
+  DriverCapabilities get capabilities => const DriverCapabilities(
+    a11yTree: true,
+  );
+
+  @override
+  Future<Snapshot> snapshot() async => Snapshot(
+    roots: [const AxNode(role: 'application', name: 'app')],
+    capturedAt: DateTime.now().toUtc(),
+    revision: 1,
+  );
+
+  @override
+  Future<void> perform(AutomationAction action) async {
+    if (action is InvokeAction) {
+      _last = {'name': action.name, 'ok': true};
+    }
+  }
+
+  @override
+  Future<Uint8List> screenshot({int maxPx = 0}) async => Uint8List(0);
+
+  @override
+  Future<void> close() async {}
+}
+
+final class _NativeAppSession implements ResolvedSession {
+  _NativeAppSession(this.binding);
+
+  @override
+  final SessionBinding binding;
+
+  @override
+  final _NativeAppDriver driver = _NativeAppDriver();
+
+  @override
+  Uri? get url => null;
+
+  @override
+  BehavioralDriver? asBehavioral() => null;
+
+  @override
+  Future<void> detach() async {}
 }
 
 final class _OsStubSession implements ResolvedSession {

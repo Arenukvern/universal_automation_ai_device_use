@@ -70,10 +70,12 @@ class DriverCapabilities {
   /// - keyboard: `TypeAction`, `KeyPressAction` — always covered.
   /// - scroll: `ScrollAction` — covered when the session is anchored.
   /// - pointer, SEMANTIC (the background default): `ClickAtAction` with a
-  ///   `windowId` and no `pixelInjection` is an AX hit-test
-  ///   (`AXUIElementCopyElementAtPosition`) plus the element's action — no
-  ///   focus, no visible window, no synthesized event. A hit that resolves to
-  ///   another application refuses rather than pressing a stranger's button.
+  ///   `windowId` and no `pixelInjection` resolves the innermost bounded
+  ///   node in the ANCHORED app's own AX tree and presses it (ADR 0012) —
+  ///   no screen-space dependency, no focus, no synthesized event. When
+  ///   the tree has no bounds it falls back to an AX hit-test
+  ///   (`AXUIElementCopyElementAtPosition`), refusing a hit on another
+  ///   application rather than pressing a stranger's button.
   /// - pointer, EVENTS: `pixelInjection: true` posts real pointer events and
   ///   needs the window on the current Space (refuses with the reason
   ///   otherwise). GLOBAL pointer verbs (`clickAt` without a windowId,

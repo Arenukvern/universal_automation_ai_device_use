@@ -254,8 +254,14 @@ void main() {
         exposure: _hiddenWindow,
       );
       expect(diagnosis['state'], 'windowOffScreen');
-      expect(diagnosis['remedy'], contains('foreground: true'));
-      expect(diagnosis['remedy'], contains('onScreenOnly: false'));
+      final remedy = diagnosis['remedy']! as String;
+      // ADR 0012: the background route comes first; raising is an
+      // explicitly named last resort, not the default remedy.
+      expect(remedy, contains('waitForTreeMs'));
+      expect(remedy, contains('focusChanged: false'));
+      expect(remedy.indexOf('waitForTreeMs'),
+          lessThan(remedy.indexOf('foreground: true')));
+      expect(remedy, contains('onScreenOnly: false'));
     });
 
     test('no window at all is distinct from a hidden one', () {

@@ -468,6 +468,19 @@ final class LegacyBridge implements AxDriverBridge {
   );
 }
 
+/// A bridge with the background assistive kick (ADR 0012).
+final class KickBridge extends FakeBridge implements AccessibilityKickBridge {
+  int kickCalls = 0;
+  int kickCode = 0;
+
+  @override
+  BridgeJsonResult requestAccessibilityJson(int pid) {
+    kickCalls++;
+    calls.add('kick($pid)');
+    return (code: kickCode, json: '{}');
+  }
+}
+
 final class AllWindowsFakeBridge extends FakeBridge
     implements AllWindowListingBridge {
   @override
@@ -544,6 +557,70 @@ void main() {
     expect(bridge.calls, contains('elementAt(110.0,120.0)'));
     expect(bridge.calls, contains('press(9)'));
     expect(bridge.pointerEvents, isEmpty);
+  });
+
+  test('window-local clickAt resolves from the anchored app tree, without '
+      'a screen-space hit-test (ADR 0012)', () async {
+    final bridge = FakeBridge()
+      ..snapshotAppResult = (
+        code: 0,
+        json: '{"role":"application","name":"Finder",'
+            '"attributes":{"axid":"0","pid":"42"},'
+            '"children":[{"role":"window","name":"Downloads",'
+            '"attributes":{"axid":"1","pid":"42"},'
+            '"bounds":{"left":10,"top":20,"width":800,"height":600},'
+            '"children":[{"role":"button","name":"Save",'
+            '"attributes":{"axid":"55","pid":"42"},'
+            '"bounds":{"left":100,"top":110,"width":40,"height":20}}]}]}',
+      );
+    final driver = MacosDriver(bridge: bridge, targetPid: 42);
+    await driver.perform(const ClickAtAction(100, 100, windowId: 77));
+    // Screen point (110,120) is inside the node's bounds — the press goes
+    // to that node's own handle. No system-wide hit-test, no pointer.
+    expect(bridge.calls, isNot(contains('elementAt(110.0,120.0)')));
+    expect(bridge.calls, contains('press(55)'));
+    expect(bridge.pointerEvents, isEmpty);
+  });
+
+  test('the assistive kick materializes a tree without activating the app '
+      '(ADR 0012)', () async {
+    final bridge = KickBridge()
+      ..snapshotAppResult = (
+        code: 0,
+        json: '{"role":"application","name":"Finder",'
+            '"attributes":{"axid":"0","pid":"42"},'
+            '"children":[{"role":"button","name":"Save",'
+            '"attributes":{"axid":"2"},'
+            '"bounds":{"left":10,"top":20,"width":80,"height":24}}]}',
+      );
+    final driver = MacosDriver(bridge: bridge, targetPid: 42);
+    final result = await driver.awaitBackgroundTree(pid: 42, waitMs: 200);
+    expect(result['state'], 'ok');
+    expect(result['focusChanged'], false);
+    expect(result['controls'], 1);
+    expect(bridge.kickCalls, 1);
+    expect(
+      bridge.calls.any((call) => call.startsWith('activate(')),
+      isFalse,
+    );
+  });
+
+  test('an opaque tree is named, never silently raised (ADR 0012)', () async {
+    final bridge = KickBridge()
+      ..snapshotAppResult = (
+        code: 0,
+        json: '{"role":"application","name":"Finder",'
+            '"attributes":{"axid":"0","pid":"42"},'
+            '"children":[]}',
+      );
+    final driver = MacosDriver(bridge: bridge, targetPid: 42);
+    final result = await driver.awaitBackgroundTree(pid: 42, waitMs: 50);
+    expect(result['state'], 'notExposed');
+    expect('${result['remedy']}', contains('VM service'));
+    expect(
+      bridge.calls.any((call) => call.startsWith('activate(')),
+      isFalse,
+    );
   });
 
   test('requiresForeground is false for window-local clickAt', () {

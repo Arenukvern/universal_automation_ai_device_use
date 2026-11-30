@@ -1,8 +1,11 @@
+import 'dart:convert';
 import 'dart:ffi';
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
+import 'package:universal_automation_interface/universal_automation_interface.dart';
 
+import 'accessibility_activation.dart';
 import 'driver_bindings.dart';
 
 /// Outcome of one bridge observation call: an error code plus the JSON
@@ -195,6 +198,15 @@ abstract interface class AllWindowListingBridge {
   BridgeJsonResult allWindowsJson({int pid = 0});
 }
 
+/// Optional extension for the background assistive kick (ADR 0012). Older
+/// bridges simply lack it and the driver refuses by name — no focus steal.
+// ignore: one_member_abstracts
+abstract interface class AccessibilityKickBridge {
+  /// Asks one app to expose its accessibility tree without activating it.
+  /// 0 ok · non-zero is the native attribute-refusal code.
+  BridgeJsonResult requestAccessibilityJson(int pid);
+}
+
 /// Optional extension so custom bridges retain the original capture ABI.
 ///
 /// The JPEG path is a NEW native verb, not a re-encoding of the PNG
@@ -240,6 +252,7 @@ final class NativeAxDriverBridge
     implements
         AxDriverBridge,
         AllWindowListingBridge,
+        AccessibilityKickBridge,
         EncodedCaptureBridge,
         ScreenCaptureConsentBridge {
   @override
@@ -253,6 +266,15 @@ final class NativeAxDriverBridge
 
   @override
   bool requestTrust() => axdrvRequestTrust();
+
+  @override
+  BridgeJsonResult requestAccessibilityJson(int pid) {
+    try {
+      return (code: 0, json: jsonEncode(requestAppAccessibility(pid)));
+    } on ProtocolException catch (error) {
+      return (code: error.code ?? 1, json: '');
+    }
+  }
 
   @override
   bool screenCaptureTrusted() => axdrvScreenCaptureTrusted();

@@ -15,4 +15,5 @@ Canonical index for docs.page: [index.mdx](./index.mdx).
 | 0009 | One semantic experience — Safari via safaridriver, scrape-based snapshots | Accepted |
 | 0010 | The lens — texture-plane capture, event-plane presence, on-demand byte plane | Accepted |
 | 0011 | The OS-intents tier — the 2026 App Intents surface, Shortcuts-layer executor | Accepted |
+| 0012 | Native background control channel — no web between native surfaces | Accepted |
 | 0009 | One MCP server with adapters                                                                                             | Accepted |

@@ -173,15 +173,14 @@ whose taps legitimately change no semantics.
 **Two `clickAt` paths on the OS tier — they are not equivalent.**
 
 - `clickAt {windowId, x, y}` **without** `pixelInjection` → the semantic path:
-the point is hit-tested against the system-wide AX tree
-(`AXUIElementCopyElementAtPosition`) and the element's action is performed.
-No focus and no key window needed, no synthesized event. **This is the
-background default.** The point must still be uncovered on the current
-Space: the hit-test answers whatever is on screen there, so a window that
-is covered or on another Space resolves to the covering application.
-It also enforces the anchor: a hit that resolves to
-another application refuses (`window-local clickAt hit pid X, expected
-anchored pid Y`) instead of pressing a stranger's button.
+the innermost bounded node in the **anchored app's own AX tree** containing
+that window-local point is pressed (ADR 0012) — no screen-space dependency,
+no focus, no synthesized event. **This is the background default.** Only
+when the app tree exposes no bounds does it fall back to a system-wide AX
+hit-test (`AXUIElementCopyElementAtPosition`), which needs the point
+uncovered on the current Space and refuses a hit on another pid
+(`window-local clickAt hit pid X, expected anchored pid Y`) instead of
+pressing a stranger's button.
 - `pixelInjection: true` → real pointer events posted to the pid. Needs the
 window on the current Space; refuses with the reason otherwise.
 
@@ -434,6 +433,26 @@ failure. Before concluding "it has no window", read what the tools say:
 - A locked screen (`CGSSessionScreenIsLocked`) or a sleeping display
   blocks every UI run: nothing renders and nobody sees the result. Ask
   the user to unlock instead of driving behind the lock screen.
+
+## Native background loop (no browser, no webview, ADR 0012)
+
+For a native macOS app or an instrumented Flutter app, the whole loop is
+native:
+
+1. `automation_list_apps` → `app: {pid}` (or `bundleId`/`name`) on every call.
+2. `automation_observe` with `app` + `waitForTreeMs: 1500` when the tree is
+   empty — the assistive kick materializes it without activation; the
+   receipt's `backgroundTree.focusChanged` must be `false`. Do **not**
+   reach for `foreground: true` except as an explicit last resort.
+3. Act with `setValue` / `elementAction` / semantic `clickAt {windowId, x, y}`
+   (`focusCost: none`), or pid-scoped `type` / `key` / `scroll`.
+4. Pass `expectChange: true` on dispatched events: `reason: noChange` names
+   an event that was posted but did not land.
+5. For app-defined tools, `automation_act` with `action: invoke`: with a VM
+   service endpoint configured it routes to the Flutter app natively
+   (`routedTo.transport: vmService`), and the app's answer rides back on
+   the receipt. No JS channel and no owned webview sit between the two
+   native processes.
 
 ## Background browser without CDP (macOS, ADR 0065)
 
